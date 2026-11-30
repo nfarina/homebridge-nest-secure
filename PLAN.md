@@ -1,0 +1,126 @@
+# homebridge-nest-secure — plan
+
+A Homebridge plugin that **is** the Nest cloud for one Nest Guard: it speaks just enough
+OpenWeave for the Guard (and its Nest Detects) to treat it as their service, and exposes
+the system to Apple Home. Pure TypeScript, no native modules, no root, no Docker.
+
+Reference implementation: `../nest-secure-resurrection` (cited as `NSR:` below).
+It is the protocol oracle; this repo re-implements only the parts listed here.
+
+## Why everything can live inside the plugin
+
+- **No TUN device needed.** NSR terminates the Weave tunnel on a Linux TUN interface
+  (`service-tun0`) only so OpenWeave's C++ stack can receive Detect traffic as ordinary IPv6.
+  The tunnel just carries raw IPv6 packets inside Weave messages. We can parse IPv6 → UDP →
+  Weave in userspace and build reply packets the same way. Detect traffic is UDP with Weave
+  Reliable Messaging: NSR sends to Detects with `kSendFlag_RequestAck` whenever there is
+  no TCP connection (`NSR: wyse_owner_service_v2.cpp` around lines 3409–3530).
+- **Crypto is all in Node's built-in OpenSSL**: secp224r1 ECDH/ECDSA (verified with
+  `crypto.getCurves()` on Node 26; check the Pi's Node too), AES-128, HMAC-SHA1, SHA-256, HKDF.
+  J-PAKE for PASE is plain BigInt math (`NSR: server/enrollment/pase_crypto.py`).
+- **Pi constraints** (`armv7l` / `armhf`, 921 MiB RAM): NSR's images are amd64/arm64 only, and
+  OpenWeave would have to be cross-compiled. Pure JS sidesteps both.
+
+## Architecture
+
+```
+Guard ──TCP 11095──▶ WeaveServer (message layer, CASE responder, sessions)
+                      ├─ Directory      ServiceEndpointQuery → "everything is at this host:port"
+                      ├─ Pairing        PairDeviceToAccount  → accept the allow-listed Guard
+                      ├─ Tunnel         control msgs + IPv6 data ──▶ userspace IPv6/UDP ──▶ Detect sessions
+                      └─ WDM            subscribe/notify both ways, custom commands
+                                       │
+                         GuardState (decoded traits) ◀──▶ Homebridge accessories
+                         Settings (PINs, Detect placement) from config.json
+```
+
+One process, one port: NSR's three roles (directory, pairing, gateway) run in one
+process here, presenting a different service endpoint certificate per endpoint
+ID, as NSR's `MultiEndpointCASEAuth` already does for the gateway endpoints.
+
+## Milestones (each ends with something observable; stop at any of them)
+
+**M0 — Prove the hardware with NSR, harvest reference data. ✅ (2026-11-30, partial)**
+Spare Guard (node `18b43000003e8784`) enrolled against NSR running on the Mac in Apple `container`.
+Proven on stock firmware: it accepts our service config + CA, does CASE with our directory and
+gateway, opens the tunnel, subscribes to settings (non-PIN settings pushes were ACKed), sends 13
+initial trait notifications, then live deltas, and uploads logs over BDX. Not reached: PIN push,
+arming and Detect pairing. NSR fetches the fabric secret over access-token CASE, and its device
+manager's Identify step is hijacked by `container`'s UDP port forwarding (see
+`docs/M0-reference-run.md`). Data: `reference/` (logs with WDM hex, decoded state, BDX logs, PKI).
+
+**What M0 changed in the plan:**
+- **The Guard won't arm without PINs.** It raises blocking issue 49 `CredentialsProblem` until the
+  service pushes UserPincodesSettingsTrait 0x0E01. PIN push moves from M3 into M2.
+- **Fabric secret: use an access-token CASE session, not PASE.** `GetFabricConfig` over an Entry Key
+  (PASE) session is refused with `Common:AccessDenied`, even on a brand-new fabric before any service
+  pairing (tested 2026-11-30); the Guard also dropped the BLE link afterwards. The Guard trusts the
+  access-token certificate from our service config, so the plugin connects straight to the Guard's IP
+  (no Identify step, so no NAT issue) and does CASE with our initiator (proven against real OpenWeave in
+  M1) using the access token's cert/key, then calls `GetFabricConfig`.
+- **The Guard did CASE with the gateway over UDP/WRM** (no TCP connection on those messages), so
+  the plugin must serve UDP 11095 with reliable messaging, not just TCP.
+- **Enrollment over BLE is in hand.** `guard_ble_provision.py` (fixed in the NSR clone: WoBLE
+  handshake order, BTP acks/windows, Identify payload) does PASE + CreateFabric + Wi-Fi from a Mac.
+  It's the reference for our own enrollment tool.
+
+**M1 — Guard completes CASE with the plugin and queries the directory.**
+TLV ✅ · Weave message header encode/decode · TCP framing · AES-128-CTR + HMAC-SHA1 message
+encryption · Weave certificate TLV ↔ X.509 fields · CASE responder (ECDH secp224r1, key
+confirmation) · directory response (`NSR: wyse_owner_service_v2.cpp:327-413`).
+Requires re-enrolling the Guard with a service config pointing at the Pi (see "Enrollment").
+Exit: log line "directory answered Guard 18b43000…". **This is the riskiest milestone; if it
+stalls on byte-level crypto mismatches, that's the moment to decide whether to continue.**
+
+**M1 — done (2026-11-30).** Our CASE + message layer interoperates with real OpenWeave (NSR's
+directory with its self-test CA hook, both configs; `src/tools/case-probe.ts`), and the real Guard
+did CASE with our TypeScript directory (`src/tools/dev-server.ts`) during re-enrollment, sent an
+encrypted ServiceEndpointQuery and followed our answer to NSR's gateway. Also proven:
+`src/tools/fabric-secret.ts` (our CASE initiator + access token, straight to the Guard) reads the
+fabric secret. With it, NSR's gateway pushed UserPincodesSettingsTrait, blocking issue 49 cleared, and
+keypad arm/disarm with the PIN works. API arm/disarm = WDM custom command to trait profile 0x235a0303,
+schema v5, command type 1 (`reference/m1-app.log`).
+
+**M2 — Read-only Guard in Apple Home.** Tunnel open handshake (`NSR: patches/MockTunnelServer.cpp`
+`HandleTunnelControlMsg`) · inbound WDM SubscribeRequest (0x24) from the Guard → reply with the
+settings notification, then subscribe back to the Guard's live traits (`kGuardLiveTraits`,
+`NSR: wyse_owner_service_v2.cpp:692`) · decode SecurityTrait 0x0E06 (arm mode/state, alarm
+state) · PIN push (UserPincodesSettingsTrait 0x0E01, ApplicationKeysTrait 0x001D; PINs encrypted
+with Passcode Config2 using keys derived from the fabric secret,
+`NSR: wyse_owner_service_v2.cpp:1313-1540, 1814-1950`). Without it the Guard refuses to arm ·
+HomeKit SecuritySystem (current state only).
+Exit: arming at the keypad shows up in the Home app.
+
+**M3 — Control.** Custom command request (`BuildCustomCommandRequest`, line ~2898) for
+arm/disarm from HomeKit.
+Exit: arm/disarm from Home/Siri.
+
+**M4 — Detects.** Userspace IPv6/UDP + WRM over the tunnel · Detect subscribe/notify
+(`HandleDetectWdmMessage`, line ~3549) · shared CASE session (Detects reuse the Guard's
+CASE session key, `MaybeProbeSharedCaseWdm`) · decode SecurityOpenCloseTrait 0x235A020A and
+AmbientMotionTrait 0x235A0201 → HomeKit ContactSensor / MotionSensor / Battery.
+Exit: opening a door flips a contact sensor in Home.
+
+**Later / maybe:** Detect pairing to the fabric (`NSR: detect_enroll.py`); a full in-plugin
+enrollment (PASE initiator + `RegisterServicePairAccount` + `GetFabricConfig`) so NSR is no
+longer needed at all; Detect settings push (Pathlight, chime); battery ESR.
+
+## Enrollment
+
+The service config written into the Guard names one directory host:port and the CA it
+trusts. Moving the Guard from NSR-on-Mac (M0) to the plugin-on-Pi means enrolling again
+with the Entry Key, with a service config pointing at the Pi. Plan: reuse the M0 PKI files in
+the plugin, and add a small `scripts/enroll` path once the plugin answers directory + pairing.
+Until then, NSR's tooling can do the client side.
+
+## Non-goals
+
+Mobile apps, web UI, remote access (Apple Home hub covers it), Google Home, NFC Tags,
+event history, multiple Guards.
+
+## Conventions
+
+- TypeScript → CommonJS in `dist/` (Homebridge 1.8 and 2.x both load it). Runtime deps: none.
+  Target Node 22 (the Pi runs Homebridge's bundled Node 22.22 at `/opt/homebridge/bin/node`).
+- `npm test` builds and runs `node --test` on `dist/**/*.test.js`.
+- Test vectors from the NSR Python code live in `test/fixtures/`, regenerated by `scripts/`.

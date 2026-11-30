@@ -1,0 +1,34 @@
+{
+  "name": "homebridge-nest-secure",
+  "displayName": "Nest Secure (local)",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Runs a minimal local replacement for Nest's cloud inside Homebridge so a Nest Guard and its Nest Detects work in Apple Home.",
+  "license": "Apache-2.0",
+  "main": "dist/index.js",
+  "files": [
+    "dist/**/*.js",
+    "!dist/**/*.test.js",
+    "config.schema.json"
+  ],
+  "keywords": [
+    "homebridge-plugin",
+    "nest",
+    "nest-secure",
+    "openweave"
+  ],
+  "engines": {
+    "node": ">=22.0.0",
+    "homebridge": "^1.8.0 || ^2.0.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test \"dist/**/*.test.js\""
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "homebridge": "^2.5.1",
+    "typescript": "^5.9.3"
+  }
+}

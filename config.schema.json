@@ -1,0 +1,17 @@
+{
+  "pluginAlias": "NestSecure",
+  "pluginType": "platform",
+  "singular": true,
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": { "title": "Name", "type": "string", "default": "Nest Secure" },
+      "weavePort": {
+        "title": "Weave port",
+        "type": "integer",
+        "default": 11095,
+        "description": "TCP/UDP port the Nest Guard connects to. Must match the address in the service config written during enrollment."
+      }
+    }
+  }
+}

@@ -1,0 +1,157 @@
+/**
+ * Minimal Weave TCP client: connect, CASE as initiator, then request/response on new exchanges.
+ * Used for talking to the Guard directly (e.g. GetFabricConfig with the access token) and for probes.
+ */
+import { connect, type Socket } from 'node:net';
+import { randomInt } from 'node:crypto';
+import { CaseInitiator, type CaseSession } from './case';
+import type { EndpointCredentials } from './cert';
+import { CASEConfig, CommonMsg, Profile, SecurityMsg } from './constants';
+import {
+  decodeHeader,
+  decodeStatusReport,
+  encodeMessage,
+  EncryptionType,
+  ExchangeFlag,
+  frameTcp,
+  openMessage,
+  TcpDeframer,
+  type WeaveMessage,
+} from './message';
+
+export class WeaveStatusError extends Error {
+  constructor(
+    readonly profileId: number,
+    readonly statusCode: number,
+  ) {
+    super(`peer sent StatusReport profile=0x${profileId.toString(16)} code=0x${statusCode.toString(16)}`);
+  }
+}
+
+export class WeaveClient {
+  private readonly deframer = new TcpDeframer();
+  private readonly queue: Buffer[] = [];
+  private waiter?: (b: Buffer | null) => void;
+  private closed = false;
+  private messageId = randomInt(1, 0x7fffffff);
+  private exchangeId = randomInt(1, 0xffff);
+  session?: CaseSession;
+
+  private constructor(
+    private readonly socket: Socket,
+    readonly localNodeId: bigint,
+    readonly peerNodeId: bigint,
+  ) {
+    socket.on('data', (d: Buffer) => {
+      for (const m of this.deframer.push(d)) this.deliver(m);
+    });
+    socket.on('close', () => {
+      this.closed = true;
+      this.deliver(null);
+    });
+    socket.on('error', () => undefined);
+  }
+
+  static async connect(host: string, port: number, localNodeId: bigint, peerNodeId: bigint, timeoutMs = 10000): Promise<WeaveClient> {
+    const socket = connect(port, host);
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => {
+        socket.destroy();
+        reject(new Error(`connect to ${host}:${port} timed out`));
+      }, timeoutMs);
+      socket.once('connect', () => {
+        clearTimeout(t);
+        resolve();
+      });
+      socket.once('error', (e) => {
+        clearTimeout(t);
+        reject(e);
+      });
+    });
+    return new WeaveClient(socket, localNodeId, peerNodeId);
+  }
+
+  private deliver(m: Buffer | null): void {
+    if (this.waiter) {
+      const w = this.waiter;
+      this.waiter = undefined;
+      w(m);
+    } else if (m) this.queue.push(m);
+  }
+
+  private next(timeoutMs: number): Promise<Buffer> {
+    const q = this.queue.shift();
+    if (q) return Promise.resolve(q);
+    if (this.closed) return Promise.reject(new Error('connection closed by peer'));
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        this.waiter = undefined;
+        reject(new Error('timed out waiting for a reply'));
+      }, timeoutMs);
+      this.waiter = (b) => {
+        clearTimeout(t);
+        if (b) resolve(b);
+        else reject(new Error('connection closed by peer'));
+      };
+    });
+  }
+
+  private send(exchangeId: number, profileId: number, messageType: number, payload: Uint8Array, encrypted: boolean): void {
+    const msg: WeaveMessage = {
+      version: 1,
+      messageId: this.messageId++ >>> 0,
+      sourceNodeId: this.localNodeId,
+      destNodeId: this.peerNodeId,
+      encryptionType: encrypted ? EncryptionType.AES128CTRSHA1 : EncryptionType.None,
+      keyId: encrypted ? this.session!.keyId : 0,
+      exchangeFlags: ExchangeFlag.Initiator,
+      messageType,
+      exchangeId,
+      profileId,
+      payload,
+    };
+    const ctx = { localNodeId: this.localNodeId, peerNodeId: this.peerNodeId };
+    this.socket.write(frameTcp(encodeMessage(msg, ctx, encrypted ? this.session!.keys : undefined)));
+  }
+
+  private async receive(timeoutMs: number): Promise<WeaveMessage> {
+    const h = decodeHeader(await this.next(timeoutMs));
+    const ctx = { localNodeId: this.localNodeId, peerNodeId: this.peerNodeId };
+    const m = openMessage(h, ctx, h.encryptionType === EncryptionType.None ? undefined : this.session?.keys);
+    if (m.profileId === Profile.Common && m.messageType === CommonMsg.StatusReport) {
+      const s = decodeStatusReport(m.payload);
+      if (s.statusCode !== 0) throw new WeaveStatusError(s.profileId, s.statusCode);
+    }
+    return m;
+  }
+
+  /** Establish a CASE session with the given local credentials. */
+  async establishCase(credentials: EndpointCredentials, config: number = CASEConfig.Config2): Promise<CaseSession> {
+    const init = new CaseInitiator({ credentials, localNodeId: this.localNodeId, peerNodeId: this.peerNodeId, config });
+    const ex = this.exchangeId++ & 0xffff;
+    this.send(ex, Profile.Security, SecurityMsg.CASEBeginSessionRequest, init.beginSessionRequest(), false);
+    const resp = await this.receive(15000);
+    if (resp.profileId !== Profile.Security || resp.messageType !== SecurityMsg.CASEBeginSessionResponse) {
+      throw new Error(`unexpected CASE reply profile=0x${resp.profileId.toString(16)} type=${resp.messageType}`);
+    }
+    const confirm = init.processBeginSessionResponse(resp.payload);
+    this.send(ex, Profile.Security, SecurityMsg.CASEInitiatorKeyConfirm, confirm, false);
+    this.session = init.session!;
+    return this.session;
+  }
+
+  /** Encrypted request on a new exchange; resolves with the first reply on it. */
+  async request(profileId: number, messageType: number, payload: Uint8Array, timeoutMs = 15000): Promise<WeaveMessage> {
+    if (!this.session) throw new Error('no CASE session');
+    const ex = this.exchangeId++ & 0xffff;
+    this.send(ex, profileId, messageType, payload, true);
+    for (;;) {
+      const m = await this.receive(timeoutMs);
+      if (m.exchangeId === ex) return m;
+    }
+  }
+
+  close(): void {
+    this.socket.end();
+  }
+}
