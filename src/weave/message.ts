@@ -124,7 +124,9 @@ export function encodeMessage(m: WeaveMessage, ctx: NodeContext, keys?: SessionK
     b.writeBigUInt64LE(m.destNodeId);
     head.push(b);
   }
-  const plaintext = Buffer.concat([encodeExchangeHeader(m), m.payload]);
+  // Tunneled data (V2, TunneledData flag) carries a raw payload with no exchange header.
+  const tunneled = ((m.extraFlags ?? 0) & HeaderFlag.TunneledData) !== 0;
+  const plaintext = tunneled ? Buffer.from(m.payload) : Buffer.concat([encodeExchangeHeader(m), m.payload]);
   if (m.encryptionType === EncryptionType.None) return Buffer.concat([...head, plaintext]);
   if (m.encryptionType !== EncryptionType.AES128CTRSHA1 || !keys) throw new Error('encryption requested without session keys');
 
@@ -194,8 +196,8 @@ export function decodeHeader(buf: Uint8Array): DecodedHeader {
   };
 }
 
-/** Decrypt/verify (if needed) and split off the exchange header. */
-export function openMessage(h: DecodedHeader, ctx: NodeContext, keys?: SessionKeys): WeaveMessage {
+/** Decrypt/verify (if needed); returns the plaintext payload (exchange header + payload, or tunneled data). */
+export function openPayload(h: DecodedHeader, ctx: NodeContext, keys?: SessionKeys): Buffer {
   let plaintext: Buffer;
   if (h.encryptionType === EncryptionType.None) {
     plaintext = h.body;
@@ -212,6 +214,13 @@ export function openMessage(h: DecodedHeader, ctx: NodeContext, keys?: SessionKe
   } else {
     throw new Error(`unsupported encryption type ${h.encryptionType}`);
   }
+  return plaintext;
+}
+
+/** Decrypt/verify (if needed) and split off the exchange header. Not for tunneled data (see openPayload). */
+export function openMessage(h: DecodedHeader, ctx: NodeContext, keys?: SessionKeys): WeaveMessage {
+  const plaintext = openPayload(h, ctx, keys);
+  if (h.extraFlags & HeaderFlag.TunneledData) throw new Error('tunneled data has no exchange header; use openPayload');
   const { header, payload } = decodeExchangeHeader(plaintext);
   return {
     ...header,

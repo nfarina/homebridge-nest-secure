@@ -25,6 +25,7 @@ export const SecurityMsg = {
   CASEBeginSessionResponse: 11,
   CASEInitiatorKeyConfirm: 12,
   CASEReconfigure: 13,
+  KeyError: 101,
 } as const;
 export const SecurityStatus = {
   AuthenticationFailed: 8,

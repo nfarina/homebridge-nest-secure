@@ -91,6 +91,22 @@ with Passcode Config2 using keys derived from the fabric secret,
 HomeKit SecuritySystem (current state only).
 Exit: arming at the keypad shows up in the Home app.
 
+**M2 — done (2026-12-01).** The plugin (in Homebridge on the Mac) is the Guard's whole service:
+directory, tunnel (terminated in userspace: IPv6/UDP inside tunneled-data messages), CASE over TCP and
+over UDP/WRM inside the tunnel, KeyError for stale sessions, WDM mutual subscription, settings push
+including PINs (Passcode Config2, matching OpenWeave's vectors byte for byte), automatic fabric-secret
+fetch on first tunnel, and a HomeKit SecuritySystem that follows keypad arm/disarm live.
+Learned on the real Guard:
+- SecurityArmTrait 0x235a0303: field 1 = mode (1 off, 2 home, 3 away); **field 3 = transition flag**
+  (2 during the exit countdown, 1 once settled); field 7 = time of the last change. NSR's "arm state"
+  mapping (1 = disarmed) is wrong.
+- SecurityAlarmingTrait 0x235a0301 field 1 = 1 none / 2 prealarm (entry countdown) / 3 alarming.
+- The Guard's SubscribeRequest carries no subscription id (the service assigns one) and asks for 20
+  settings traits; NSR (and we) answer 13.
+- After a service restart the Guard keeps using its old session keys until it gets a KeyError. If its
+  previous subscription went unanswered, it backs off for several minutes before re-subscribing.
+- The Guard tries BDX log uploads and Time sync; both are unanswered for now.
+
 **M3 — Control.** Custom command request (`BuildCustomCommandRequest`, line ~2898) for
 arm/disarm from HomeKit.
 Exit: arm/disarm from Home/Siri.

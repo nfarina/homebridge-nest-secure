@@ -1,182 +1,85 @@
 /**
- * Weave service endpoint server (TCP). M1 scope: CASE responder + Service Directory.
+ * Weave service: TCP listener, Weave tunnel termination and the Service Directory.
  *
- * A CASE session is bound to the TCP connection it was established on, as in OpenWeave.
- * The local node for a message is its destination node id (each service endpoint has its own
- * certificate). Replies mirror the request's message version and always carry both node ids.
+ * The Guard keeps a TCP connection to the Tunnel endpoint, opens a tunnel (TunnelOpenV2) and then
+ * sends everything else (CASE with Router, pairing, WDM, time sync, BDX) as IPv6/UDP packets inside
+ * tunneled-data messages. We terminate those in userspace: packets to a service endpoint ULA on the
+ * Weave port become a UDP "flow" transport on the node; replies are wrapped back the same way.
  */
-import { EventEmitter } from 'node:events';
 import { createServer, type Server, type Socket } from 'node:net';
-import { randomInt } from 'node:crypto';
-import { CaseError, CaseResponder, type CaseSession } from './case';
-import type { EndpointCredentials, WeaveCertificate } from './cert';
-import { CommonMsg, Profile, SecurityMsg, ServiceDirectoryMsg, ServiceEndpoint } from './constants';
+import type { EndpointCredentials } from './cert';
+import { CommonStatus, Profile, ServiceDirectoryMsg, ServiceEndpoint, WEAVE_PORT } from './constants';
 import { encodeServiceEndpointResponse, type DirectoryEntry } from './directory';
-import {
-  decodeHeader,
-  encodeMessage,
-  encodeStatusReport,
-  EncryptionType,
-  ExchangeFlag,
-  frameTcp,
-  openMessage,
-  TcpDeframer,
-  type WeaveMessage,
-} from './message';
+import { buildUdp6, formatIp6, nodeIdFromInterfaceId, parseUdp6, subnetOf, WEAVE_SUBNET_SERVICE } from './ipv6';
+import { encodeMessage, EncryptionType, frameTcp, HeaderFlag, TcpDeframer, type WeaveMessage } from './message';
+import { hex, WeaveNode, type Inbound, type Logger, type Transport } from './node';
+import type { CaseSession } from './case';
 
-export interface Logger {
-  info(msg: string): void;
-  warn(msg: string): void;
-  debug(msg: string): void;
-}
+export const TunnelMsg = {
+  Open: 0x01,
+  RouteUpdate: 0x02,
+  Close: 0x03,
+  Reconnect: 0x04,
+  OpenV2: 0x07,
+  Liveness: 0x08,
+} as const;
+const PROFILE_TUNNELING = 0x00000012;
+const TUNNEL_HEADER_V1 = 0x01;
 
 export interface WeaveServerOptions {
-  /** Certificate + key for a local service endpoint id, or undefined if we don't serve it. */
   credentialsFor(endpointId: bigint): EndpointCredentials | undefined;
-  /** Entries returned to ServiceEndpointQuery. */
   directoryEntries(): DirectoryEntry[];
-  /** Node ids allowed to establish CASE sessions. Empty: allow any (logged). */
   allowedPeers?: Set<bigint>;
   log: Logger;
 }
 
-export interface WeaveServerEvents {
-  session: [session: CaseSession, remote: string];
-  directoryQuery: [peerNodeId: bigint, entries: DirectoryEntry[]];
-}
-
-const hex = (v: bigint) => '0x' + v.toString(16).padStart(16, '0');
-
-class Connection {
+class TcpConnection implements Transport {
+  readonly kind = 'tcp' as const;
+  readonly description: string;
+  readonly remoteAddress?: string;
+  peerNodeId?: bigint;
+  tunnel?: { session: CaseSession; flows: Map<string, Transport> };
   private readonly deframer = new TcpDeframer();
-  private readonly sessions = new Map<number, CaseSession>();
-  private readonly pendingCase = new Map<number, CaseResponder>(); // by exchange id
-  private nextMessageId = randomInt(1, 0x7fffffff);
-  peerNodeId = 0n;
 
   constructor(
-    private readonly socket: Socket,
+    readonly socket: Socket,
     private readonly server: WeaveServer,
-    private readonly opts: WeaveServerOptions,
-    readonly remote: string,
   ) {
+    this.description = `tcp ${socket.remoteAddress}:${socket.remotePort}`;
+    this.remoteAddress = socket.remoteAddress?.replace(/^::ffff:/, '');
     socket.on('data', (d: Buffer) => {
-      for (const m of this.deframer.push(d)) this.onMessage(m);
+      for (const m of this.deframer.push(d)) this.server.onTcpMessage(this, m);
     });
   }
 
-  private onMessage(raw: Buffer): void {
-    const log = this.opts.log;
-    let msg: WeaveMessage;
-    let localNodeId: bigint;
-    try {
-      const h = decodeHeader(raw);
-      if (h.sourceNodeId !== undefined) this.peerNodeId = h.sourceNodeId;
-      const session = h.encryptionType === EncryptionType.None ? undefined : this.sessions.get(h.keyId);
-      localNodeId = h.destNodeId ?? session?.localNodeId ?? ServiceEndpoint.Directory;
-      if (h.encryptionType !== EncryptionType.None && !session) {
-        log.warn(`${this.remote}: message with unknown key id 0x${h.keyId.toString(16)} dropped`);
-        return;
-      }
-      msg = openMessage(h, { peerNodeId: this.peerNodeId, localNodeId }, session?.keys);
-    } catch (e) {
-      log.warn(`${this.remote}: undecodable message dropped: ${(e as Error).message}`);
-      return;
-    }
-    log.debug(`${this.remote}: rx ${hex(this.peerNodeId)}→${hex(localNodeId)} profile=0x${msg.profileId.toString(16)} type=${msg.messageType} ex=0x${msg.exchangeId.toString(16)} enc=${msg.encryptionType}`);
-
-    if (msg.profileId === Profile.Security) this.onSecurity(msg, localNodeId);
-    else if (msg.profileId === Profile.ServiceDirectory && msg.messageType === ServiceDirectoryMsg.ServiceEndpointQuery) this.onDirectoryQuery(msg, localNodeId);
-    else if (msg.profileId === Profile.Common && msg.messageType === CommonMsg.StatusReport) log.debug(`${this.remote}: status report on exchange 0x${msg.exchangeId.toString(16)}`);
-    else log.info(`${this.remote}: unhandled profile=0x${msg.profileId.toString(16)} type=${msg.messageType}`);
-  }
-
-  private reply(req: WeaveMessage, localNodeId: bigint, profileId: number, messageType: number, payload: Uint8Array, session?: CaseSession): void {
-    const msg: WeaveMessage = {
-      version: req.version,
-      messageId: this.nextMessageId++ >>> 0,
-      sourceNodeId: localNodeId,
-      destNodeId: this.peerNodeId,
-      encryptionType: session ? EncryptionType.AES128CTRSHA1 : EncryptionType.None,
-      keyId: session?.keyId ?? 0,
-      exchangeFlags: req.exchangeFlags & ExchangeFlag.Initiator ? 0 : ExchangeFlag.Initiator,
-      messageType,
-      exchangeId: req.exchangeId,
-      profileId,
-      payload,
-    };
-    const wire = encodeMessage(msg, { localNodeId, peerNodeId: this.peerNodeId }, session?.keys);
-    this.socket.write(frameTcp(wire));
-  }
-
-  private onSecurity(msg: WeaveMessage, localNodeId: bigint): void {
-    const log = this.opts.log;
-    try {
-      if (msg.messageType === SecurityMsg.CASEBeginSessionRequest) {
-        const credentials = this.opts.credentialsFor(localNodeId);
-        if (!credentials) throw new CaseError(`no credentials for endpoint ${hex(localNodeId)}`);
-        const allowed = this.opts.allowedPeers;
-        const responder = new CaseResponder({
-          credentials,
-          localNodeId,
-          peerNodeId: this.peerNodeId,
-          verifyPeer: (cert: WeaveCertificate, peer: bigint) => {
-            if (cert.subjectId !== peer) throw new CaseError(`certificate subject ${cert.subjectId?.toString(16)} ≠ sender ${hex(peer)}`);
-            if (allowed && allowed.size > 0 && !allowed.has(peer)) throw new CaseError(`node ${hex(peer)} not in allowed peers`);
-            if (!allowed || allowed.size === 0) log.warn(`accepting CASE from ${hex(peer)} (no allowedPeers configured; certificate chain not validated)`);
-          },
-        });
-        const resp = responder.processBeginSessionRequest(msg.payload);
-        this.pendingCase.set(msg.exchangeId, responder);
-        this.reply(msg, localNodeId, Profile.Security, SecurityMsg.CASEBeginSessionResponse, resp);
-        log.debug(`${this.remote}: CASE BeginSessionResponse sent for ${hex(this.peerNodeId)} as ${hex(localNodeId)}`);
-      } else if (msg.messageType === SecurityMsg.CASEInitiatorKeyConfirm) {
-        const responder = this.pendingCase.get(msg.exchangeId);
-        if (!responder) throw new CaseError('key confirm on unknown exchange');
-        this.pendingCase.delete(msg.exchangeId);
-        const session = responder.processInitiatorKeyConfirm(msg.payload);
-        this.sessions.set(session.keyId, session);
-        log.info(`CASE session established with ${hex(session.peerNodeId)} as ${hex(session.localNodeId)} (key 0x${session.keyId.toString(16)}, ${this.remote})`);
-        this.server.emit('session', session, this.remote);
-      } else {
-        log.info(`${this.remote}: unhandled security message type ${msg.messageType}`);
-      }
-    } catch (e) {
-      const code = e instanceof CaseError ? e.statusCode : 0;
-      log.warn(`${this.remote}: CASE failed: ${(e as Error).message}`);
-      this.pendingCase.delete(msg.exchangeId);
-      this.reply(msg, localNodeId, Profile.Common, CommonMsg.StatusReport, encodeStatusReport(Profile.Security, code));
-    }
-  }
-
-  private onDirectoryQuery(msg: WeaveMessage, localNodeId: bigint): void {
-    const session = this.sessions.get(msg.keyId);
-    if (!session || msg.encryptionType === EncryptionType.None) {
-      this.opts.log.warn(`${this.remote}: unauthenticated directory query refused`);
-      this.reply(msg, localNodeId, Profile.Common, CommonMsg.StatusReport, encodeStatusReport(Profile.Common, 0x0014));
-      return;
-    }
-    const entries = this.opts.directoryEntries();
-    this.reply(msg, localNodeId, Profile.ServiceDirectory, ServiceDirectoryMsg.ServiceEndpointResponse, encodeServiceEndpointResponse(entries), session);
-    this.opts.log.info(`directory answered ${hex(session.peerNodeId)}: ${entries.map((e) => `${e.endpointId.toString(16).slice(-2)}→${e.host}:${e.port}`).join(' ')}`);
-    this.server.emit('directoryQuery', session.peerNodeId, entries);
+  send(wire: Buffer): void {
+    if (!this.socket.destroyed) this.socket.write(frameTcp(wire));
   }
 }
 
-export class WeaveServer extends EventEmitter<WeaveServerEvents> {
+export class WeaveServer {
+  readonly node: WeaveNode;
   private readonly servers: Server[] = [];
 
   constructor(private readonly opts: WeaveServerOptions) {
-    super();
+    this.node = new WeaveNode({ credentialsFor: opts.credentialsFor, allowedPeers: opts.allowedPeers, log: opts.log });
+    this.node.handle(Profile.ServiceDirectory, (inb) => this.onDirectory(inb));
+    this.node.handle(PROFILE_TUNNELING, (inb) => this.onTunnelControl(inb));
+  }
+
+  get log(): Logger {
+    return this.opts.log;
   }
 
   listenTcp(port: number, host?: string): Promise<void> {
     const srv = createServer((socket) => {
-      const remote = `${socket.remoteAddress}:${socket.remotePort}`;
-      this.opts.log.debug(`TCP connection from ${remote} on :${port}`);
-      socket.on('error', (e) => this.opts.log.debug(`${remote}: ${e.message}`));
-      socket.on('close', () => this.opts.log.debug(`${remote}: closed`));
-      new Connection(socket, this, this.opts, remote);
+      const conn = new TcpConnection(socket, this);
+      this.log.debug(`${conn.description}: connected (:${port})`);
+      socket.on('error', (e) => this.log.debug(`${conn.description}: ${e.message}`));
+      socket.on('close', () => {
+        this.log.debug(`${conn.description}: closed${conn.tunnel ? ' (tunnel down)' : ''}`);
+        this.node.dropSessionsFor(conn);
+      });
     });
     this.servers.push(srv);
     return new Promise((resolve, reject) => {
@@ -188,4 +91,122 @@ export class WeaveServer extends EventEmitter<WeaveServerEvents> {
   close(): void {
     for (const s of this.servers) s.close();
   }
+
+  /** @internal */
+  onTcpMessage(conn: TcpConnection, raw: Buffer): void {
+    const tunneled = this.node.receive(raw, conn, ServiceEndpoint.Directory);
+    if (tunneled) this.onTunneledPacket(conn, tunneled.tunneled, tunneled.session);
+  }
+
+  // -------------------------------------------------------------------------
+  // Service Directory
+  // -------------------------------------------------------------------------
+
+  private onDirectory(inb: Inbound): void {
+    if (inb.msg.messageType !== ServiceDirectoryMsg.ServiceEndpointQuery) return;
+    if (!inb.session) {
+      this.log.warn(`${inb.transport.description}: unauthenticated directory query refused`);
+      inb.status(Profile.Common, CommonStatus.AccessDenied, { plaintext: true });
+      return;
+    }
+    const entries = this.opts.directoryEntries();
+    inb.reply(Profile.ServiceDirectory, ServiceDirectoryMsg.ServiceEndpointResponse, encodeServiceEndpointResponse(entries));
+    this.log.info(`directory answered ${hex(inb.peerNodeId)}`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Tunnel
+  // -------------------------------------------------------------------------
+
+  private onTunnelControl(inb: Inbound): void {
+    const conn = inb.transport as TcpConnection;
+    if (!inb.session || inb.transport.kind !== 'tcp') {
+      inb.status(Profile.Common, CommonStatus.AccessDenied, { plaintext: true });
+      return;
+    }
+    const p = Buffer.from(inb.msg.payload);
+    switch (inb.msg.messageType) {
+      case TunnelMsg.OpenV2:
+      case TunnelMsg.Open: {
+        let info = '';
+        if (inb.msg.messageType === TunnelMsg.OpenV2 && p.length >= 6) {
+          const roles = ['?', 'border gateway', 'standalone', 'mobile'];
+          info = ` role=${roles[p[0]] ?? p[0]} type=${p[1]} srcIntf=${p[2]} liveness=${p[3]}/${p.readUInt16LE(4)}s`;
+        }
+        conn.tunnel = { session: inb.session, flows: new Map() };
+        this.log.info(`tunnel open from ${hex(inb.peerNodeId)}${info} (${conn.description})`);
+        inb.status(Profile.Common, CommonStatus.Success);
+        break;
+      }
+      case TunnelMsg.RouteUpdate:
+      case TunnelMsg.Liveness:
+      case TunnelMsg.Reconnect:
+        this.log.debug(`tunnel control ${inb.msg.messageType} from ${hex(inb.peerNodeId)}`);
+        inb.status(Profile.Common, CommonStatus.Success);
+        break;
+      case TunnelMsg.Close:
+        this.log.info(`tunnel closed by ${hex(inb.peerNodeId)}`);
+        conn.tunnel = undefined;
+        inb.status(Profile.Common, CommonStatus.Success);
+        break;
+      default:
+        inb.status(Profile.Common, CommonStatus.UnsupportedMessage);
+    }
+  }
+
+  private onTunneledPacket(conn: TcpConnection, payload: Buffer, session: CaseSession): void {
+    if (!conn.tunnel) conn.tunnel = { session, flows: new Map() };
+    if (payload[0] !== TUNNEL_HEADER_V1) {
+      this.log.warn(`${conn.description}: unknown tunnel header version ${payload[0]}`);
+      return;
+    }
+    const pkt = parseUdp6(payload.subarray(1));
+    if (!pkt) {
+      this.log.debug(`${conn.description}: non-UDP tunneled packet (${payload.length - 1} bytes) dropped`);
+      return;
+    }
+    if (subnetOf(pkt.dst) !== WEAVE_SUBNET_SERVICE || pkt.dstPort !== WEAVE_PORT) {
+      this.log.debug(`tunneled UDP ${formatIp6(pkt.src)}.${pkt.srcPort} → ${formatIp6(pkt.dst)}.${pkt.dstPort} not for us; dropped`);
+      return;
+    }
+    const flowKey = `${pkt.src.toString('hex')}.${pkt.srcPort}>${pkt.dst.toString('hex')}`;
+    let flow = conn.tunnel.flows.get(flowKey);
+    if (!flow) {
+      const src = Buffer.from(pkt.dst);
+      const dst = Buffer.from(pkt.src);
+      const dstPort = pkt.srcPort;
+      flow = {
+        kind: 'udp',
+        // Inside the tunnel the source node id is usually omitted: it is implied by the IPv6 interface id.
+        peerNodeId: nodeIdFromInterfaceId(pkt.src),
+        description: `tun ${formatIp6(dst)}.${dstPort}→${src.readUInt16BE(14).toString(16)}`,
+        send: (wire: Buffer) => this.sendTunneled(conn, buildUdp6(src, dst, WEAVE_PORT, dstPort, wire)),
+      };
+      conn.tunnel.flows.set(flowKey, flow);
+    }
+    this.node.receive(pkt.payload, flow, nodeIdFromInterfaceId(pkt.dst));
+  }
+
+  private sendTunneled(conn: TcpConnection, ipPacket: Buffer): void {
+    const tun = conn.tunnel;
+    if (!tun) return;
+    const msg: WeaveMessage = {
+      version: 2,
+      messageId: this.node.allocMessageId(),
+      sourceNodeId: tun.session.localNodeId,
+      destNodeId: tun.session.peerNodeId,
+      extraFlags: HeaderFlag.TunneledData,
+      encryptionType: EncryptionType.AES128CTRSHA1,
+      keyId: tun.session.keyId,
+      exchangeFlags: 0,
+      messageType: 0,
+      exchangeId: 0,
+      profileId: 0,
+      payload: Buffer.concat([Buffer.from([TUNNEL_HEADER_V1]), ipPacket]),
+    };
+    const ctx = { localNodeId: tun.session.localNodeId, peerNodeId: tun.session.peerNodeId };
+    conn.send(encodeMessage(msg, ctx, tun.session.keys));
+  }
 }
+
+export { ServiceEndpoint };

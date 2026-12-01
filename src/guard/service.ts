@@ -1,0 +1,310 @@
+/**
+ * The service side of a Nest Guard's WDM conversation.
+ *
+ *   Guard → SubscribeRequest (its settings traits) on exchange E
+ *   us    → Notification part 1 (settings)  ← Guard StatusReport
+ *   us    → Notification part 2 (intrusion) ← Guard StatusReport
+ *   us    → SubscribeResponse {sub id, timeout}; E done
+ *   us    → SubscribeRequest (Guard's live traits, same sub id) on new exchange F
+ *   Guard → Notifications on F (we answer each with StatusReport success), then SubscribeResponse
+ *   Guard → later Notifications / SubscribeConfirm on new exchanges (StatusReport success)
+ *
+ * Settings changes are pushed as Notifications on new exchanges with a new data version.
+ */
+import { EventEmitter } from 'node:events';
+import { randomInt } from 'node:crypto';
+import { CommonMsg, CommonStatus, Profile } from '../weave/constants';
+import { decodeStatusReport } from '../weave/message';
+import type { CaseSession } from '../weave/case';
+import { hex, type Inbound, type Transport, type WeaveNode } from '../weave/node';
+import {
+  encodeNotification,
+  encodeSubscribeRequest,
+  encodeSubscribeResponse,
+  parseNotification,
+  parseSubscribeRequest,
+  parseSubscribeResponse,
+  PROFILE_WDM,
+  WdmMsg,
+} from '../weave/wdm';
+import { asBigInt, asNumber, field, type TlvElement } from '../weave/tlv';
+import { buildSettingsElements, type GuardSettings } from './settings';
+
+/** Traits we subscribe to on the Guard (NSR kGuardLiveTraits). */
+export const GUARD_LIVE_TRAITS = [
+  0x00000017, 0x00000019, 0x0000001c, 0x235a0201, 0x235a0301, 0x235a0303, 0x235a0305, 0x235a0306, 0x235a0307, 0x235a0801,
+  0x235a0c01, 0x235a0c02, 0x235a0c03, 0x235a2104,
+];
+
+export const GuardTrait = {
+  SecurityAlarming: 0x235a0301,
+  SecurityArm: 0x235a0303,
+  BlockingIssues: 0x235a0306,
+  PanicAlarming: 0x235a0307,
+} as const;
+
+export type ArmMode = 'off' | 'home' | 'away';
+/** 'arming' = exit countdown running. */
+export type ArmState = 'disarmed' | 'arming' | 'armed';
+export type AlarmState = 'none' | 'prealarm' | 'alarming';
+
+export interface GuardState {
+  online: boolean;
+  armMode?: ArmMode;
+  armState?: ArmState;
+  alarmState?: AlarmState;
+  panic?: AlarmState;
+  /** When the arm mode last changed (ms since epoch; SecurityArmTrait field 7). */
+  armChangedMs?: number;
+  blockingIssues: number[];
+  /** Latest data per trait profile id. */
+  traits: Map<number, TlvElement>;
+}
+
+const ARM_MODES: Record<number, ArmMode> = { 1: 'off', 2: 'home', 3: 'away' };
+const ALARM_STATES: Record<number, AlarmState> = { 1: 'none', 2: 'prealarm', 3: 'alarming' };
+
+interface Link {
+  transport: Transport;
+  session: CaseSession;
+  localNodeId: bigint;
+  version: 1 | 2;
+  subscriptionId: bigint;
+}
+
+export interface GuardServiceEvents {
+  state: [state: GuardState];
+  subscribed: [];
+}
+
+export class GuardService extends EventEmitter<GuardServiceEvents> {
+  readonly state: GuardState = { online: false, blockingIssues: [], traits: new Map() };
+  private link?: Link;
+  private dataVersion = BigInt(Date.now());
+
+  constructor(
+    private readonly node: WeaveNode,
+    readonly guardNodeId: bigint,
+    private readonly settings: () => GuardSettings | undefined,
+  ) {
+    super();
+    node.handle(PROFILE_WDM, (inb) => this.onUnsolicited(inb));
+  }
+
+  private get log() {
+    return this.node.log;
+  }
+
+  // -------------------------------------------------------------------------
+  // Guard subscribes to our settings
+  // -------------------------------------------------------------------------
+
+  private onUnsolicited(inb: Inbound): void {
+    if (inb.peerNodeId !== this.guardNodeId) {
+      this.log.info(`WDM message from unknown node ${hex(inb.peerNodeId)} ignored`);
+      return;
+    }
+    switch (inb.msg.messageType) {
+      case WdmMsg.SubscribeRequest:
+        return this.onSubscribeRequest(inb);
+      case WdmMsg.NotificationRequest:
+        this.applyNotification(inb.msg.payload);
+        return inb.status(Profile.Common, CommonStatus.Success);
+      case WdmMsg.SubscribeConfirmRequest:
+        return inb.status(Profile.Common, CommonStatus.Success);
+      case WdmMsg.SubscribeCancelRequest:
+        this.log.info('Guard cancelled its subscription');
+        return inb.status(Profile.Common, CommonStatus.Success);
+      default:
+        this.log.info(`WDM message type 0x${inb.msg.messageType.toString(16)} from Guard not handled`);
+    }
+  }
+
+  private onSubscribeRequest(inb: Inbound): void {
+    if (!inb.session) return;
+    const req = parseSubscribeRequest(inb.msg.payload);
+    const timeout = Math.max(req.timeoutMin ?? 0, Math.min(120, req.timeoutMax ?? 120));
+    const subscriptionId = req.subscriptionId ?? BigInt(randomInt(0x1000, 0x7fffffff));
+    this.link = {
+      transport: inb.transport,
+      session: inb.session,
+      localNodeId: inb.localNodeId,
+      version: inb.msg.version,
+      subscriptionId,
+    };
+    this.log.info(`Guard subscribed to ${req.paths.length} settings traits (sub 0x${subscriptionId.toString(16)}, timeout ${timeout}s)`);
+
+    const cfg = this.settings();
+    if (!cfg) {
+      this.log.warn('no Guard settings configured; answering the subscription without data');
+      inb.reply(PROFILE_WDM, WdmMsg.SubscribeResponse, encodeSubscribeResponse(subscriptionId, timeout));
+      this.subscribeToGuard();
+      return;
+    }
+    const ver = this.nextDataVersion();
+    const peer = inb.peerNodeId;
+    const ex = inb.msg.exchangeId;
+    let part = 1;
+    inb.reply(PROFILE_WDM, WdmMsg.NotificationRequest, encodeNotification(subscriptionId, buildSettingsElements(cfg, this.guardNodeId, ver, 1)));
+    this.node.onExchange(peer, ex, false, (next) => {
+      if (!this.isSuccess(next, `settings part ${part}`)) {
+        this.node.endExchange(peer, ex, false);
+        return;
+      }
+      if (part === 1) {
+        part = 2;
+        next.reply(PROFILE_WDM, WdmMsg.NotificationRequest, encodeNotification(subscriptionId, buildSettingsElements(cfg, this.guardNodeId, ver, 2)));
+        return;
+      }
+      this.node.endExchange(peer, ex, false);
+      next.reply(PROFILE_WDM, WdmMsg.SubscribeResponse, encodeSubscribeResponse(subscriptionId, timeout));
+      this.log.info(`settings delivered to Guard (data version ${ver})`);
+      this.subscribeToGuard();
+    });
+  }
+
+  private isSuccess(inb: Inbound, what: string): boolean {
+    if (inb.msg.profileId === Profile.Common && inb.msg.messageType === CommonMsg.StatusReport) {
+      const s = decodeStatusReport(inb.msg.payload);
+      if (s.statusCode === CommonStatus.Success) return true;
+      this.log.warn(`Guard rejected ${what}: profile 0x${s.profileId.toString(16)} code 0x${s.statusCode.toString(16)}`);
+      return false;
+    }
+    this.log.warn(`unexpected reply to ${what}: profile 0x${inb.msg.profileId.toString(16)} type ${inb.msg.messageType}`);
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // We subscribe to the Guard's live state
+  // -------------------------------------------------------------------------
+
+  private subscribeToGuard(): void {
+    const link = this.link;
+    if (!link) return;
+    let initial = 0;
+    this.node.startExchange(
+      {
+        transport: link.transport,
+        peerNodeId: this.guardNodeId,
+        localNodeId: link.localNodeId,
+        session: link.session,
+        version: link.version,
+        profileId: PROFILE_WDM,
+        messageType: WdmMsg.SubscribeRequest,
+        payload: encodeSubscribeRequest(link.subscriptionId, GUARD_LIVE_TRAITS),
+      },
+      (inb) => {
+        if (inb.msg.profileId === PROFILE_WDM && inb.msg.messageType === WdmMsg.NotificationRequest) {
+          initial++;
+          this.applyNotification(inb.msg.payload);
+          inb.status(Profile.Common, CommonStatus.Success);
+        } else if (inb.msg.profileId === PROFILE_WDM && inb.msg.messageType === WdmMsg.SubscribeResponse) {
+          const r = parseSubscribeResponse(inb.msg.payload);
+          this.node.endExchange(this.guardNodeId, inb.msg.exchangeId, true);
+          this.state.online = true;
+          this.log.info(`subscribed to Guard state (${initial} initial notifications${r.timeout ? `, timeout ${r.timeout}s` : ""})`);
+          this.emit('subscribed');
+          this.emit('state', this.state);
+        } else if (inb.msg.profileId === Profile.Common && inb.msg.messageType === CommonMsg.StatusReport) {
+          const s = decodeStatusReport(inb.msg.payload);
+          this.log.warn(`Guard refused our subscription: profile 0x${s.profileId.toString(16)} code 0x${s.statusCode.toString(16)}`);
+          this.node.endExchange(this.guardNodeId, inb.msg.exchangeId, true);
+        }
+      },
+    );
+  }
+
+  private applyNotification(payload: Uint8Array): void {
+    let n;
+    try {
+      n = parseNotification(payload);
+    } catch (e) {
+      this.log.warn(`undecodable notification from Guard: ${(e as Error).message}`);
+      return;
+    }
+    let changed = false;
+    for (const el of n.dataElements) {
+      if (!el.data || (el.resourceId !== undefined && el.resourceId !== this.guardNodeId)) continue;
+      this.state.traits.set(el.profileId, el.data);
+      changed = true;
+    }
+    if (!changed) return;
+    const snapshot = () =>
+      JSON.stringify([this.state.armMode, this.state.armState, this.state.alarmState, this.state.panic, this.state.blockingIssues]);
+    const before = snapshot();
+    this.decode();
+    const after = snapshot();
+    if (before !== after) {
+      this.log.info(
+        `Guard state: mode=${this.state.armMode} arm=${this.state.armState} alarm=${this.state.alarmState} panic=${this.state.panic}` +
+
+          (this.state.blockingIssues.length ? ` blocking=[${this.state.blockingIssues.join(',')}]` : ''),
+      );
+      this.emit('state', this.state);
+    }
+  }
+
+  private decode(): void {
+    const t = this.state.traits;
+    const arm = t.get(GuardTrait.SecurityArm);
+    if (arm) {
+      // Field 1 = arm mode. Field 3 is a transition flag, not an arm state: 2 while the exit countdown
+      // runs, 1 once settled (observed on a real Guard: Away + 3=2 for 60 s, then 3=1). Field 7 = when it changed.
+      this.state.armMode = ARM_MODES[asNumber(field(arm, 1)) ?? 0];
+      const transition = asNumber(field(arm, 3));
+      this.state.armState = this.state.armMode === 'off' || !this.state.armMode ? 'disarmed' : transition === 2 ? 'arming' : 'armed';
+      const t7 = asBigInt(field(arm, 7));
+      this.state.armChangedMs = t7 !== undefined ? Number(t7) : undefined;
+    }
+    const alarm = t.get(GuardTrait.SecurityAlarming);
+    if (alarm) this.state.alarmState = ALARM_STATES[asNumber(field(alarm, 1)) ?? 0];
+    const panic = t.get(GuardTrait.PanicAlarming);
+    if (panic) this.state.panic = ALARM_STATES[asNumber(field(panic, 1)) ?? 0];
+    const blocking = t.get(GuardTrait.BlockingIssues);
+    if (blocking) {
+      const list = field(blocking, 1);
+      this.state.blockingIssues =
+        list && (list.type === 'array' || list.type === 'struct')
+          ? list.value.map((e) => asNumber(field(e, 1))).filter((c): c is number => c !== undefined)
+          : [];
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Settings updates
+  // -------------------------------------------------------------------------
+
+  private nextDataVersion(): bigint {
+    this.dataVersion += 1n;
+    return this.dataVersion;
+  }
+
+  /** Push current settings to a subscribed Guard (e.g. after a PIN change). */
+  pushSettings(): void {
+    const link = this.link;
+    const cfg = this.settings();
+    if (!link || !cfg) return;
+    const ver = this.nextDataVersion();
+    const send = (part: 1 | 2) =>
+      this.node.startExchange(
+        {
+          transport: link.transport,
+          peerNodeId: this.guardNodeId,
+          localNodeId: link.localNodeId,
+          session: link.session,
+          version: link.version,
+          profileId: PROFILE_WDM,
+          messageType: WdmMsg.NotificationRequest,
+          payload: encodeNotification(link.subscriptionId, buildSettingsElements(cfg, this.guardNodeId, ver, part)),
+        },
+        (inb) => {
+          this.node.endExchange(this.guardNodeId, inb.msg.exchangeId, true);
+          if (this.isSuccess(inb, `settings update part ${part}`) && part === 1) send(2);
+          else if (part === 2) this.log.info(`settings update delivered (data version ${ver})`);
+        },
+      );
+    send(1);
+  }
+}
+
+export { asBigInt };

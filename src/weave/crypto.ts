@@ -154,8 +154,8 @@ export function newEphemeralKey(curveId: number): EphemeralKey {
   return { publicPoint, sharedSecret: (peer) => ecdh.computeSecret(peer) };
 }
 
-export function hkdf(h: HashName, ikm: Uint8Array, salt: Uint8Array, length: number): Buffer {
-  return Buffer.from(hkdfSync(h, ikm, salt, Buffer.alloc(0), length));
+export function hkdf(h: HashName, ikm: Uint8Array, salt: Uint8Array, length: number, info: Uint8Array = Buffer.alloc(0)): Buffer {
+  return Buffer.from(hkdfSync(h, ikm, salt, info, length));
 }
 
 export function hmacSha1(key: Uint8Array, ...parts: Uint8Array[]): Buffer {
