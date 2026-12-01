@@ -18,6 +18,7 @@ import { decodeStatusReport } from '../weave/message';
 import type { CaseSession } from '../weave/case';
 import { hex, type Inbound, type Transport, type WeaveNode } from '../weave/node';
 import {
+  encodeCustomCommand,
   encodeNotification,
   encodeSubscribeRequest,
   encodeSubscribeResponse,
@@ -27,7 +28,7 @@ import {
   PROFILE_WDM,
   WdmMsg,
 } from '../weave/wdm';
-import { asBigInt, asNumber, field, type TlvElement } from '../weave/tlv';
+import { asBigInt, asNumber, field, tlv, type TlvElement } from '../weave/tlv';
 import { buildSettingsElements, type GuardSettings } from './settings';
 
 /** Traits we subscribe to on the Guard (NSR kGuardLiveTraits). */
@@ -268,6 +269,60 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
           ? list.value.map((e) => asNumber(field(e, 1))).filter((c): c is number => c !== undefined)
           : [];
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Commands
+  // -------------------------------------------------------------------------
+
+  /**
+   * Arm or disarm (SecurityArmTrait 0x235a0303 schema v5, command 1), as `userId` via the "remote app"
+   * method (4). Resolves when the Guard accepts; rejects on refusal or timeout.
+   */
+  setArmMode(mode: ArmMode, userId: bigint, timeoutMs = 10000): Promise<void> {
+    const link = this.link;
+    if (!link) return Promise.reject(new Error('Guard is not connected'));
+    const wire = { off: 1, home: 2, away: 3 }[mode];
+    const user = Buffer.alloc(10);
+    user.writeUInt16LE(2, 0); // RESOURCE_TYPE_USER
+    user.writeBigUInt64LE(userId, 2);
+    const payload = encodeCustomCommand(this.guardNodeId, GuardTrait.SecurityArm, 5, 1, [
+      tlv.uint(1, wire),
+      tlv.struct(2, [tlv.uint(1, 4), tlv.bytes(2, user)]),
+    ]);
+    return new Promise((resolve, reject) => {
+      let exchangeId = 0;
+      const timer = setTimeout(() => {
+        this.node.endExchange(this.guardNodeId, exchangeId, true);
+        reject(new Error('Guard did not answer the arm command'));
+      }, timeoutMs);
+      exchangeId = this.node.startExchange(
+        {
+          transport: link.transport,
+          peerNodeId: this.guardNodeId,
+          localNodeId: link.localNodeId,
+          session: link.session,
+          version: link.version,
+          profileId: PROFILE_WDM,
+          messageType: WdmMsg.CustomCommandRequest,
+          payload,
+        },
+        (inb) => {
+          clearTimeout(timer);
+          this.node.endExchange(this.guardNodeId, inb.msg.exchangeId, true);
+          if (inb.msg.profileId === PROFILE_WDM && inb.msg.messageType === WdmMsg.CustomCommandResponse) {
+            this.log.info(`Guard accepted arm mode "${mode}"`);
+            resolve();
+          } else if (inb.msg.profileId === Profile.Common && inb.msg.messageType === CommonMsg.StatusReport) {
+            const st = decodeStatusReport(inb.msg.payload);
+            if (st.statusCode === CommonStatus.Success) resolve();
+            else reject(new Error(`Guard refused arm mode "${mode}": profile 0x${st.profileId.toString(16)} code 0x${st.statusCode.toString(16)}`));
+          } else {
+            reject(new Error(`unexpected reply to arm command: profile 0x${inb.msg.profileId.toString(16)} type ${inb.msg.messageType}`));
+          }
+        },
+      );
+    });
   }
 
   // -------------------------------------------------------------------------

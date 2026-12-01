@@ -107,9 +107,20 @@ Learned on the real Guard:
   previous subscription went unanswered, it backs off for several minutes before re-subscribing.
 - The Guard tries BDX log uploads and Time sync; both are unanswered for now.
 
-**M3 — Control.** Custom command request (`BuildCustomCommandRequest`, line ~2898) for
-arm/disarm from HomeKit.
-Exit: arm/disarm from Home/Siri.
+**M3 — Control. ✅ (2026-12-01)** HomeKit target state → WDM CustomCommandRequest (0x29) to
+SecurityArmTrait 0x235a0303 schema v5, command 1, args {1: mode, 2: {1: 4 (remote app), 2: user
+ResourceId}}. The Guard answers CustomCommandResponse (0x2a). Home shows "Arming…" during the exit
+countdown, then Away/Stay; disarm works (iOS requires an unlocked device).
+
+**Next, before M4 — move to the Pi.** The Guard's service config names this Mac (directory
+192.168.1.74:11096), so it has to be re-enrolled with the Pi's address. Quickest: re-pair with NSR's
+wizard advertising the Pi, with the plugin's directory pointing the pairing endpoint at NSR's pairing
+container. Cleaner: implement the pairing endpoint (PairDeviceToAccount) and an enrollment CLI in this
+repo (BLE/PASE + CreateFabric + Wi-Fi + RegisterServicePairAccount, PKI generation), so NSR isn't
+needed at all.
+
+**Loose ends:** BDX log upload (the Guard retries SendInit every minute; unanswered), Time sync, a
+"Guard offline" fault when the tunnel drops, Guard cert chain validation (allowlist only today).
 
 **M4 — Detects.** Userspace IPv6/UDP + WRM over the tunnel · Detect subscribe/notify
 (`HandleDetectWdmMessage`, line ~3549) · shared CASE session (Detects reuse the Guard's

@@ -133,3 +133,14 @@ export function parseNotification(payload: Uint8Array): Notification {
     events: events?.type === 'array' ? events.value : [],
   };
 }
+
+/**
+ * CustomCommandRequest (NSR BuildCustomCommandRequest):
+ *   {1: path{1: {1: resource id, 2: [profile id, schema version] (or profile id if v1)}}, 2: command type, 20: args{…}}
+ */
+export function encodeCustomCommand(resourceId: bigint, profileId: number, schemaVersion: number, commandType: number, args: TlvElement[]): Buffer {
+  const profile = schemaVersion > 1 ? tlv.array(2, [tlv.uint(null, profileId), tlv.uint(null, schemaVersion)]) : tlv.uint(2, profileId);
+  return Buffer.from(
+    encode(tlv.struct(null, [tlv.path(1, [tlv.struct(1, [tlv.uint(1, resourceId), profile])]), tlv.uint(2, commandType), tlv.struct(20, args)])),
+  );
+}

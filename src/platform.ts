@@ -176,10 +176,20 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     const svc = accessory.getService(hap.Service.SecuritySystem) ?? accessory.addService(hap.Service.SecuritySystem);
     const Target = hap.Characteristic.SecuritySystemTargetState;
     svc.getCharacteristic(Target).setProps({ validValues: [Target.STAY_ARM, Target.AWAY_ARM, Target.DISARM] });
-    svc.getCharacteristic(Target).onSet(() => {
-      // M3: send the arm/disarm custom command. Until then, snap back to the Guard's state.
-      this.log.warn('Arming/disarming from HomeKit is not implemented yet (milestone M3)');
-      setTimeout(() => this.guard && this.updateAccessory(this.guard.state), 500);
+    svc.getCharacteristic(Target).onSet(async (value) => {
+      const mode = value === Target.AWAY_ARM ? 'away' : value === Target.STAY_ARM ? 'home' : 'off';
+      const actor = this.config.users?.[0]?.name;
+      if (!this.guard || !this.keystore || !actor) {
+        this.log.warn('Cannot arm/disarm from HomeKit: configure at least one keypad user');
+        throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      }
+      try {
+        await this.guard.setArmMode(mode, this.keystore.userId(actor));
+      } catch (e) {
+        this.log.warn((e as Error).message);
+        setTimeout(() => this.guard && this.updateAccessory(this.guard.state), 500);
+        throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      }
     });
     this.securityService = svc;
     svc.getCharacteristic(hap.Characteristic.StatusFault).updateValue(hap.Characteristic.StatusFault.GENERAL_FAULT);
