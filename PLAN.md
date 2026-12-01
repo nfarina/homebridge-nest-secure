@@ -125,8 +125,20 @@ BLE tool) puts a reset Guard on Wi-Fi. Everything runs on one port (11095). Lear
 - A factory reset creates a new fabric (and fabric secret); the plugin keys its stored secret by the
   fabric id from TunnelOpenV2 and re-reads it when that changes.
 
-**Still uses NSR output: the PKI** (CA, endpoint certs, access token in `identityDir`). Next: generate
-it ourselves (Weave certificate TLV plus the X.509 TBS encoding its signatures cover), then deploy to the Pi.
+**PKI generation — done (2026-12-01).** `src/weave/x509.ts` rebuilds the X.509 TBS that Weave
+certificate signatures cover (port of WeaveToX509.cpp; all nine weave-tool certs verify), and
+`dist/tools/gen-identity.js` creates a CA, endpoint certs and access token. Real OpenWeave (NSR's
+directory, self-test CA hook) accepted a generated CA, directory cert and device cert. Key ids are the
+last 8 bytes of SHA-1 of the public key, matching the weave tool.
+
+**On the Pi — done (2026-12-01).** Installed in the Pi's Homebridge from `npm pack`, its own identity
+generated there (private keys never left it), the Guard factory-reset, put on Wi-Fi with
+`tools/ble-setup`, and enrolled to the Pi with `enroll.js` from the Mac (public certs only). No NSR
+code or output is used any more.
+- Moving a Guard with Unregister + Register raced the Guard's teardown twice, leaving it stuck Busy
+  (factory reset needed). `enroll.js --old-identity` now uses **UpdateService** (re-points the
+  registration in place, via the old access token) — *not yet tested on a real Guard*. The
+  unregister fallback now waits 60 s before registering.
 
 **Loose ends:** BDX log upload (the Guard retries SendInit every minute; unanswered), Time sync, a
 "Guard offline" fault when the tunnel drops, Guard cert chain validation (allowlist only today).

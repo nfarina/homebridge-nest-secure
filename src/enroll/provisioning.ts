@@ -11,7 +11,7 @@ import { ServiceEndpoint, WEAVE_PORT } from '../weave/constants';
 import { encode, tlv, type TlvElement } from '../weave/tlv';
 
 export const PROFILE_SERVICE_PROVISIONING = 0x0000000f;
-export const ProvisioningMsg = { RegisterServicePairAccount: 1, UnregisterService: 3, UnpairDeviceFromAccount: 101, PairDeviceToAccount: 102 } as const;
+export const ProvisioningMsg = { RegisterServicePairAccount: 1, UpdateService: 2, UnregisterService: 3, UnpairDeviceFromAccount: 101, PairDeviceToAccount: 102 } as const;
 export const ProvisioningStatus = { ServiceAlreadyRegistered: 2, NoSuchService: 4, PairingServerError: 5 } as const;
 /** Nest's service id, as used by NSR (and the Nest app). */
 export const NEST_SERVICE_ID = 0x18b4300100000001n;
@@ -40,6 +40,14 @@ export function encodeRegisterServicePairAccount(serviceId: bigint, accountId: s
   head.writeUInt16LE(0, 6);
   head.writeBigUInt64LE(serviceId, 8);
   return Buffer.concat([head, acct, serviceConfig, pairingToken]);
+}
+
+/** UpdateService (2): config len LE16 · service id LE64 · config. Re-points an existing registration. */
+export function encodeUpdateService(serviceId: bigint, serviceConfig: Uint8Array): Buffer {
+  const head = Buffer.alloc(10);
+  head.writeUInt16LE(serviceConfig.length, 0);
+  head.writeBigUInt64LE(serviceId, 2);
+  return Buffer.concat([head, serviceConfig]);
 }
 
 export function encodeUnregisterService(serviceId: bigint): Buffer {

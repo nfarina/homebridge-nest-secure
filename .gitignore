@@ -5,3 +5,4 @@ dist/
 
 # M0 reference data: private keys, fabric secret, captures. Never commit.
 reference/
+*.tgz

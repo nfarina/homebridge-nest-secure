@@ -2,14 +2,16 @@
  * Enroll a Nest Guard (already on Wi-Fi) with this plugin's service, over the LAN.
  *
  *   node dist/tools/enroll.js --guard-ip <ip> --guard <node hex> --identity <dir> --host <service host> [--port 11095]
- *                             [--account homebridge] [--check]
+ *                             [--old-identity <dir>] [--account homebridge] [--check]
  *
  * Authenticates with the Guard's Entry Key (PASE; read from $NEST_ENTRY_KEY or prompted), then
  * replaces the Guard's service registration with one pointing at <host>:<port>, trusting our CA.
  * The plugin must already be running at <host>:<port>: during registration the Guard contacts its
  * directory and pairing endpoint. --check only authenticates and reports the Guard's fabric.
+ * --old-identity: the identity the Guard is currently registered with (its access token is needed to
+ * remove that registration). Only the new identity's certificates are read (ca.weave, access-token.cert).
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes, randomInt } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -22,6 +24,7 @@ import {
   encodeRegisterServicePairAccount,
   encodeServiceConfig,
   encodeUnregisterService,
+  encodeUpdateService,
   NEST_SERVICE_ID,
   PROFILE_SERVICE_PROVISIONING,
   ProvisioningMsg,
@@ -76,13 +79,30 @@ async function main(): Promise<void> {
     const trusted = [decode(readFileSync(join(identity!, 'ca.weave'))), decode(readFileSync(join(identity!, 'access-token.cert')))];
     const serviceConfig = encodeServiceConfig(trusted, host!, port);
 
+    // Moving a Guard between our services: re-point the existing registration with UpdateService over
+    // a CASE session with the old service's access token. Unregister + register races the Guard's
+    // teardown and can leave a registration stuck (Busy until a factory reset).
+    const oldIdentity = arg('old-identity');
+    if (oldIdentity) {
+      const oldCreds = loadEndpointCredentials(readFileSync(join(oldIdentity, 'access-token.cert')), readFileSync(join(oldIdentity, 'access-token.key.weave')));
+      const svc = await WeaveClient.connect(guardIp, 11095, 0x0000000000000100n | BigInt(randomInt(1, 0xff)), BigInt('0x' + guardHex));
+      try {
+        await svc.establishCase(oldCreds);
+        await svc.request(PROFILE_SERVICE_PROVISIONING, ProvisioningMsg.UpdateService, encodeUpdateService(NEST_SERVICE_ID, serviceConfig), 30000);
+        console.log(`Done: the Guard's service registration now points at ${host}:${port} (UpdateService).`);
+        return;
+      } finally {
+        svc.close();
+      }
+    }
+
     // Removing an existing registration needs the service's own authority: over PASE the Guard answers
     // AccessDenied, so use a CASE session with the access token of the service it's registered to.
     const unregister = async (c: WeaveClient, how: string) => {
       try {
         await c.request(PROFILE_SERVICE_PROVISIONING, ProvisioningMsg.UnregisterService, encodeUnregisterService(NEST_SERVICE_ID));
         console.log(`Removed the previous service registration (${how}).`);
-        await new Promise((r) => setTimeout(r, 5000)); // let the Guard tear down its old service connection
+        await new Promise((r) => setTimeout(r, 60000)); // let the Guard finish tearing down its old service
         return true;
       } catch (e) {
         if (e instanceof WeaveStatusError && e.profileId === PROFILE_SERVICE_PROVISIONING && e.statusCode === ProvisioningStatus.NoSuchService) {
@@ -93,8 +113,13 @@ async function main(): Promise<void> {
         throw e;
       }
     };
-    if (!(await unregister(client, 'Entry Key'))) {
-      const tokenCreds = loadEndpointCredentials(readFileSync(join(identity!, 'access-token.cert')), readFileSync(join(identity!, 'access-token.key.weave')));
+    const oldDir = arg('old-identity') ?? identity!;
+    const haveToken = existsSync(join(oldDir, 'access-token.key.weave'));
+    const handledByPase = await unregister(client, 'Entry Key');
+    if (!handledByPase && !haveToken) {
+      console.log('No access token key here to check for an existing registration; assuming the Guard has none.');
+    } else if (!handledByPase) {
+      const tokenCreds = loadEndpointCredentials(readFileSync(join(oldDir, 'access-token.cert')), readFileSync(join(oldDir, 'access-token.key.weave')));
       const svc = await WeaveClient.connect(guardIp, 11095, 0x0000000000000100n | BigInt(randomInt(1, 0xff)), BigInt('0x' + guardHex));
       try {
         await svc.establishCase(tokenCreds);
