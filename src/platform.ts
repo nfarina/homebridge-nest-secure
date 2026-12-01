@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, watchFile } from 'node:fs';
 import { join } from 'node:path';
 import type { API, Characteristic, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig, Service } from 'homebridge';
 import { loadEndpointCredentials, type EndpointCredentials } from './weave/cert';
@@ -7,7 +7,10 @@ import { WeaveServer } from './weave/server';
 import { GuardService, type GuardState } from './guard/service';
 import { KeyStore } from './guard/keystore';
 import { fetchFabricSecret } from './guard/fabric';
-import type { GuardSettings } from './guard/settings';
+import type { GuardDetect, GuardSettings } from './guard/settings';
+import { asNumber, field } from './weave/tlv';
+import { DetectHub, DetectTestMode, type DetectState } from './detect/service';
+import type { DetectSettings, Placement } from './detect/settings';
 
 export const PLUGIN_NAME = 'homebridge-nest-secure';
 export const PLATFORM_NAME = 'NestSecure';
@@ -36,12 +39,16 @@ interface NestSecureConfig extends PlatformConfig {
   timezone?: string;
   exitAllowanceSec?: number;
   entryAllowanceSec?: number;
+  /** Paired Detects (any that connect are shown; this names and places them). */
+  detects?: { nodeId: string; name?: string; placement?: Placement; room?: string; motion?: boolean; chime?: boolean; home?: boolean; away?: boolean }[];
 }
 
 export class NestSecurePlatform implements DynamicPlatformPlugin {
   private readonly accessories = new Map<string, PlatformAccessory>();
   private server?: WeaveServer;
   private guard?: GuardService;
+  private detectHub?: DetectHub;
+  private readonly detectServices = new Map<bigint, { contact: Service; motion: Service }>();
   private keystore?: KeyStore;
   private fetchingSecret = false;
 
@@ -93,6 +100,11 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
         { endpointId: ServiceEndpoint.TimeSync, host, port: gatewayPort },
       ],
       allowedPeers: new Set([guardNodeId]),
+      // Detects reach us through the Guard's tunnel: only devices joined to the Guard's fabric get there.
+      acceptTunneledPeer: (peer) => {
+        this.log.info(`accepting CASE from ${peer.toString(16).padStart(16, '0')} through the Guard's tunnel`);
+        return true;
+      },
       log: { info: (m) => this.log.info(m), warn: (m) => this.log.warn(m), debug: (m) => this.log.debug(m) },
       // Read the fabric secret (needed for PINs) when the Guard opens its tunnel, unless we already have
       // it for this fabric (a factory reset + re-enrollment creates a new fabric).
@@ -100,13 +112,17 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
         if (peerNodeId === guardNodeId && remoteAddress) void this.ensureFabricSecret(remoteAddress, guardNodeId, accessToken, fabricId);
       },
     });
-    this.guard = new GuardService(this.server.node, guardNodeId, () => this.settings());
+    this.detectHub = new DetectHub(this.server.node, () => this.keystore?.keys(), (id) => this.detectSettings(id));
+    this.detectHub.on('state', (s) => this.updateDetect(s));
+    this.watchTestModeTrigger();
+    this.guard = new GuardService(this.server.node, guardNodeId, () => this.settings(), (inb) => this.detectHub?.onUnsolicited(inb));
     this.guard.on('state', (s) => this.updateAccessory(s));
 
     await this.server.listenTcp(directoryPort);
     if (gatewayPort !== directoryPort) await this.server.listenTcp(gatewayPort);
     this.log.info(`Weave service for Guard ${c.guardNodeId} on TCP :${directoryPort}/:${gatewayPort}, advertising ${host}`);
     this.setupAccessory();
+    for (const d of c.detects ?? []) this.setupDetect(BigInt('0x' + d.nodeId));
   }
 
   private async ensureFabricSecret(host: string, guard: bigint, accessToken: EndpointCredentials, fabricId?: bigint): Promise<void> {
@@ -133,6 +149,49 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     }
   }
 
+  private detectConfig(id: bigint) {
+    return (this.config.detects ?? []).find((d) => BigInt('0x' + d.nodeId) === id);
+  }
+
+  private detectSettings(id: bigint, quiet = false): DetectSettings {
+    const d = this.detectConfig(id);
+    if (!d && !quiet) this.log.info(`Detect ${id.toString(16).padStart(16, '0')} is not in the "detects" config; using defaults (door)`);
+    return {
+      name: d?.name ?? `Detect ${id.toString(16).slice(-4)}`,
+      placement: d?.placement ?? 'door',
+      room: d?.room ?? 'Entryway',
+      motionEnabled: d?.motion !== false,
+      quietOpenEnabled: true,
+      pathlightBrightness: 2,
+      petRejection: false,
+      chime: d?.chime === false ? 0 : 1,
+      homeEnabled: d?.home !== false,
+      awayEnabled: d?.away !== false,
+    };
+  }
+
+  /** Detects the Guard should know: configured, paired earlier (cached accessories), or seen now. */
+  private knownDetects(): bigint[] {
+    const ids = new Set<bigint>();
+    for (const d of this.config.detects ?? []) ids.add(BigInt('0x' + d.nodeId));
+    for (const a of this.accessories.values()) if (typeof a.context.detectNodeId === 'string') ids.add(BigInt('0x' + a.context.detectNodeId));
+    for (const id of this.detectHub?.detects.keys() ?? []) ids.add(id);
+    return [...ids];
+  }
+
+  private guardDetects(): GuardDetect[] {
+    return this.knownDetects().map((id) => {
+      const ident = this.detectHub?.detects.get(id)?.traits.get(0x17);
+      const sw = ident ? field(ident, 7) : undefined;
+      return {
+        nodeId: id,
+        settings: this.detectSettings(id, true),
+        productId: ident ? asNumber(field(ident, 3)) : undefined,
+        softwareVersion: sw?.type === 'utf8' ? sw.value : undefined,
+      };
+    });
+  }
+
   private settings(): GuardSettings | undefined {
     const keys = this.keystore?.keys();
     if (!keys || !this.keystore) return undefined;
@@ -155,6 +214,7 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
       bypassFeatureEnabled: true,
       appConfigComplete: true,
       deviceReady: true,
+      detects: this.guardDetects(),
       keys,
     };
   }
@@ -220,5 +280,69 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     svc.getCharacteristic(Current).updateValue(current);
     svc.getCharacteristic(C.StatusFault).updateValue(s.online && s.blockingIssues.length === 0 ? C.StatusFault.NO_FAULT : C.StatusFault.GENERAL_FAULT);
     (svc.getCharacteristic(C.StatusTampered) as Characteristic).updateValue(C.StatusTampered.NOT_TAMPERED);
+  }
+
+  private setupDetect(id: bigint): { contact: Service; motion: Service } {
+    const existing = this.detectServices.get(id);
+    if (existing) return existing;
+    const { hap } = this.api;
+    const hexId = id.toString(16).padStart(16, '0');
+    const name = this.detectSettings(id).name;
+    const uuid = hap.uuid.generate(`nest-secure-detect-${hexId}`);
+    let accessory = this.accessories.get(uuid);
+    if (!accessory) {
+      accessory = new this.api.platformAccessory(name, uuid);
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+      this.accessories.set(uuid, accessory);
+    }
+    if (accessory.context.detectNodeId !== hexId) {
+      // Newly paired (or from before we recorded ids): the Guard needs it in its settings.
+      accessory.context.detectNodeId = hexId;
+      this.api.updatePlatformAccessories([accessory]);
+      setImmediate(() => this.guard?.pushSettings());
+    }
+    accessory
+      .getService(hap.Service.AccessoryInformation)!
+      .setCharacteristic(hap.Characteristic.Manufacturer, 'Nest')
+      .setCharacteristic(hap.Characteristic.Model, 'Nest Detect')
+      .setCharacteristic(hap.Characteristic.SerialNumber, hexId);
+    const contact = accessory.getService(hap.Service.ContactSensor) ?? accessory.addService(hap.Service.ContactSensor, name);
+    const motion = accessory.getService(hap.Service.MotionSensor) ?? accessory.addService(hap.Service.MotionSensor, `${name} Motion`);
+    const svcs = { contact, motion };
+    this.detectServices.set(id, svcs);
+    return svcs;
+  }
+
+  /**
+   * Diagnostic: writing a test mode name (openCloseTest, pirTest, placementGuidance, idle) to
+   * <storage>/nest-secure/detect-test-mode sends it to every connected Detect.
+   */
+  private watchTestModeTrigger(): void {
+    const file = join(this.api.user.storagePath(), 'nest-secure', 'detect-test-mode');
+    watchFile(file, { interval: 2000 }, () => {
+      if (!existsSync(file)) return;
+      const mode = readFileSync(file, 'utf8').trim() as keyof typeof DetectTestMode;
+      try {
+        unlinkSync(file);
+      } catch {
+        /* already gone */
+      }
+      if (!(mode in DetectTestMode)) return this.log.warn(`unknown Detect test mode "${mode}"`);
+      for (const id of this.detectHub?.detects.keys() ?? []) {
+        this.detectHub?.setTestMode(id, mode).catch((e: Error) => this.log.warn(e.message));
+      }
+    });
+  }
+
+  private updateDetect(s: DetectState): void {
+    const { Characteristic: C } = this.api.hap;
+    const { contact, motion } = this.setupDetect(s.nodeId);
+    if (s.open !== undefined) {
+      contact.getCharacteristic(C.ContactSensorState).updateValue(s.open ? C.ContactSensorState.CONTACT_NOT_DETECTED : C.ContactSensorState.CONTACT_DETECTED);
+    }
+    contact.getCharacteristic(C.StatusTampered).updateValue(s.tampered ? C.StatusTampered.TAMPERED : C.StatusTampered.NOT_TAMPERED);
+    contact.getCharacteristic(C.StatusActive).updateValue(s.online);
+    motion.getCharacteristic(C.MotionDetected).updateValue(s.motion);
+    motion.getCharacteristic(C.StatusActive).updateValue(s.online);
   }
 }

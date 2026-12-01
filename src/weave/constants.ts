@@ -5,6 +5,9 @@ export const NEST_VENDOR = 0x235a;
 export const Profile = {
   Common: 0x00000000,
   Security: 0x00000004,
+  FabricProvisioning: 0x00000005,
+  NetworkProvisioning: 0x00000003,
+  DeviceControl: 0x00000006,
   DeviceDescription: 0x0000000e,
   ServiceDirectory: 0x00000010,
 } as const;

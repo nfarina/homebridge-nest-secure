@@ -3,12 +3,21 @@
  *
  * Ported trait-for-trait from NSR BuildServiceSettingsNotification, which the real Guard accepts:
  * part 1 = application keys, PINs, schedules, peers, NFC tokens, timezone, setup state, arm/alarm
- * timing, motion, bypass, Assistant; part 2 = intrusion rules. Detects (peers, per-Detect traits,
- * intrusion rules for them) come in M4.
+ * timing, motion, bypass, Assistant, and per Detect its location and chime; part 2 = intrusion rules
+ * (including each Detect's motion and open/close rules).
  */
 import { encryptPasscodeConfig2, KeyId } from '../weave/appkeys';
 import { dataElement, dictKey } from '../weave/wdm';
 import { tlv, type TlvElement } from '../weave/tlv';
+import { detectChimeElement, detectLocatedElement, type DetectSettings } from '../detect/settings';
+
+export interface GuardDetect {
+  nodeId: bigint;
+  settings: DetectSettings;
+  /** From the Detect's identity trait when known (NSR hardcodes 8 / "1.3-2"). */
+  productId?: number;
+  softwareVersion?: string;
+}
 
 export interface GuardUser {
   /** Dictionary key, stable per user (1, 2, …). */
@@ -46,6 +55,7 @@ export interface GuardSettings {
   bypassFeatureEnabled: boolean;
   appConfigComplete: boolean;
   deviceReady: boolean;
+  detects: GuardDetect[];
   keys: GuardKeys;
 }
 
@@ -89,20 +99,21 @@ export function passcodeNonce(dataVersion: bigint, key: number): number {
   return n === 0 ? 1 : n;
 }
 
+/** ApplicationKeysTrait: epoch key 1 and the group master keys (sent to the Guard and to each Detect). */
+export function applicationKeysElement(keys: GuardKeys, resource: bigint, ver: bigint): TlvElement {
+  return dataElement(Trait.ApplicationKeys, resource, ver, [
+    tlv.array(1, [tlv.struct(null, [tlv.uint(1, 1), tlv.int(2, 1700000000000n), tlv.bytes(3, keys.epochKey)])]),
+    tlv.array(2, MASTER_KEYS.map((m) => tlv.struct(null, [tlv.uint(1, m.globalId), tlv.uint(2, m.shortId), tlv.bytes(3, keys[m.name])]))),
+  ]);
+}
+
 export function buildSettingsElements(cfg: GuardSettings, guard: bigint, ver: bigint, part: 1 | 2): TlvElement[] {
   const els: TlvElement[] = [];
   const users = cfg.users.filter((u) => /^\d{4,8}$/.test(u.pin));
+  const detects = [...cfg.detects].sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0));
 
   if (part === 1) {
-    els.push(
-      dataElement(Trait.ApplicationKeys, guard, ver, [
-        tlv.array(1, [tlv.struct(null, [tlv.uint(1, 1), tlv.int(2, 1700000000000n), tlv.bytes(3, cfg.keys.epochKey)])]),
-        tlv.array(
-          2,
-          MASTER_KEYS.map((m) => tlv.struct(null, [tlv.uint(1, m.globalId), tlv.uint(2, m.shortId), tlv.bytes(3, cfg.keys[m.name])])),
-        ),
-      ]),
-    );
+    els.push(applicationKeysElement(cfg.keys, guard, ver));
 
     if (users.length) {
       els.push(
@@ -137,7 +148,23 @@ export function buildSettingsElements(cfg: GuardSettings, guard: bigint, ver: bi
     }
 
     els.push(
-      emptyDict(Trait.PeerDevicesSettings, guard, ver),
+      detects.length
+        ? dataElement(Trait.PeerDevicesSettings, guard, ver, [
+            tlv.struct(
+              1,
+              detects.map((d, i) =>
+                tlv.struct(dictKey(i + 1), [
+                  tlv.uint(1, d.nodeId),
+                  tlv.utf8(2, 'nest.resource.NestDetectResource'),
+                  tlv.uint(3, 9050), // Nest vendor id
+                  tlv.uint(4, d.productId ?? 8),
+                  tlv.utf8(5, d.softwareVersion ?? '1.3-2'),
+                  tlv.bool(6, true),
+                ]),
+              ),
+            ),
+          ])
+        : emptyDict(Trait.PeerDevicesSettings, guard, ver),
       emptyDict(Trait.UserNfcTokenSettings, guard, ver),
       dataElement(Trait.TimeZone, guard, ver, [
         tlv.utf8(1, cfg.timezone),
@@ -150,6 +177,7 @@ export function buildSettingsElements(cfg: GuardSettings, guard: bigint, ver: bi
       dataElement(Trait.BypassSettings, guard, ver, [tlv.bool(1, cfg.bypassFeatureEnabled)]),
       dataElement(Trait.GoogleAssistantSettings, guard, ver, [tlv.bool(1, false)]),
     );
+    for (const d of detects) els.push(detectLocatedElement(d.nodeId, ver, d.settings), detectChimeElement(d.nodeId, ver, d.settings));
   } else {
     // Intrusion rules: factType 52 glass break, 8 hub ambient motion, 9 hub moved; security level
     // states 2,3 = home (SL1), 5,6 = away (SL2); action 2 = prealarm, 1 = none.
@@ -171,6 +199,21 @@ export function buildSettingsElements(cfg: GuardSettings, guard: bigint, ver: bi
       add(guard, SL1[i], 9, homeMotion);
       add(guard, SL2[i], 8, awayMotion);
       add(guard, SL2[i], 9, awayMotion);
+    }
+    // Per Detect: remote motion (7); open door (1) / window (4) only when a mode is excluded.
+    for (const d of detects) {
+      const ds = d.settings;
+      for (let i = 0; i < 2; i++) {
+        add(d.nodeId, SL1[i], 7, cfg.motionDetectionEnabled && ds.motionEnabled && cfg.homeMotionEnabled && ds.homeEnabled);
+        add(d.nodeId, SL2[i], 7, cfg.motionDetectionEnabled && ds.motionEnabled && cfg.awayMotionEnabled && ds.awayEnabled);
+      }
+      if (!ds.homeEnabled || !ds.awayEnabled) {
+        const open = ds.placement === 'window' ? 4 : 1;
+        for (let i = 0; i < 2; i++) {
+          add(d.nodeId, SL1[i], open, ds.homeEnabled);
+          add(d.nodeId, SL2[i], open, ds.awayEnabled);
+        }
+      }
     }
     els.push(dataElement(Trait.SecurityIntrusionSettings, guard, ver, [tlv.bool(3, cfg.motionDetectionEnabled), tlv.struct(4, rules)]));
   }

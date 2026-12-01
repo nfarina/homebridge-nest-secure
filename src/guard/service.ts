@@ -28,7 +28,7 @@ import {
   PROFILE_WDM,
   WdmMsg,
 } from '../weave/wdm';
-import { asBigInt, asNumber, field, tlv, type TlvElement } from '../weave/tlv';
+import { asBigInt, asNumber, field, tlv, type TlvElement, fmtTlv } from '../weave/tlv';
 import { buildSettingsElements, type GuardSettings } from './settings';
 
 /** Traits we subscribe to on the Guard (NSR kGuardLiveTraits). */
@@ -87,6 +87,8 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
     private readonly node: WeaveNode,
     readonly guardNodeId: bigint,
     private readonly settings: () => GuardSettings | undefined,
+    /** WDM from other nodes (Detects behind the Guard). */
+    private readonly otherPeer?: (inb: Inbound) => void,
   ) {
     super();
     node.handle(PROFILE_WDM, (inb) => this.onUnsolicited(inb));
@@ -102,6 +104,7 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
 
   private onUnsolicited(inb: Inbound): void {
     if (inb.peerNodeId !== this.guardNodeId) {
+      if (this.otherPeer) return this.otherPeer(inb);
       this.log.info(`WDM message from unknown node ${hex(inb.peerNodeId)} ignored`);
       return;
     }
@@ -223,6 +226,10 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
       this.log.warn(`undecodable notification from Guard: ${(e as Error).message}`);
       return;
     }
+    this.log.debug(
+      `Guard notification: ` +
+        [...n.dataElements.map((el) => `0x${el.profileId.toString(16)}${el.resourceId !== undefined && el.resourceId !== this.guardNodeId ? '@' + el.resourceId.toString(16) : ''}=${el.data ? fmtTlv(el.data) : '-'}`), ...n.events.map((ev) => `ev${fmtTlv(ev)}`)].join(' '),
+    );
     let changed = false;
     for (const el of n.dataElements) {
       if (!el.data || (el.resourceId !== undefined && el.resourceId !== this.guardNodeId)) continue;

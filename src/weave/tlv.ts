@@ -456,3 +456,14 @@ export function asNumber(el: TlvElement | undefined): number | undefined {
   }
   return Number(v);
 }
+
+/** Compact TLV dump for diagnostics: {tag:value,…}, [a,b], bytes as hex. */
+export function fmtTlv(el: TlvElement): string {
+  const t = el.tag === null || el.tag === undefined ? '' : typeof el.tag === 'object' ? `${el.tag.tag}:` : `${el.tag}:`;
+  const v = el.value as unknown;
+  if (el.type === 'struct' || el.type === 'path') return `${t}{${(v as TlvElement[]).map(fmtTlv).join(',')}}`;
+  if (el.type === 'array') return `${t}[${(v as TlvElement[]).map(fmtTlv).join(',')}]`;
+  if (v instanceof Uint8Array) return `${t}0x${Buffer.from(v).toString('hex')}`;
+  if (typeof v === 'bigint') return `${t}${v > 0xffffffffn ? '0x' + v.toString(16) : v}`;
+  return `${t}${String(v)}`;
+}

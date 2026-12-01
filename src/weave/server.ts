@@ -31,6 +31,7 @@ export interface WeaveServerOptions {
   credentialsFor(endpointId: bigint): EndpointCredentials | undefined;
   directoryEntries(): DirectoryEntry[];
   allowedPeers?: Set<bigint>;
+  acceptTunneledPeer?: (peer: bigint) => boolean;
   log: Logger;
   /** Called when a node opens its tunnel (fabric id from TunnelOpenV2, peer IP from the connection). */
   onTunnelOpen?(info: { peerNodeId: bigint; fabricId?: bigint; remoteAddress?: string; session: CaseSession }): void;
@@ -65,7 +66,7 @@ export class WeaveServer {
   private readonly servers: Server[] = [];
 
   constructor(private readonly opts: WeaveServerOptions) {
-    this.node = new WeaveNode({ credentialsFor: opts.credentialsFor, allowedPeers: opts.allowedPeers, log: opts.log });
+    this.node = new WeaveNode({ credentialsFor: opts.credentialsFor, allowedPeers: opts.allowedPeers, acceptTunneledPeer: opts.acceptTunneledPeer, log: opts.log });
     this.node.handle(Profile.ServiceDirectory, (inb) => this.onDirectory(inb));
     this.node.handle(PROFILE_TUNNELING, (inb) => this.onTunnelControl(inb));
     this.node.handle(PROFILE_SERVICE_PROVISIONING, (inb) => this.onPairing(inb));
@@ -214,6 +215,7 @@ export class WeaveServer {
       const dstPort = pkt.srcPort;
       flow = {
         kind: 'udp',
+        viaTunnel: true,
         // Inside the tunnel the source node id is usually omitted: it is implied by the IPv6 interface id.
         peerNodeId: nodeIdFromInterfaceId(pkt.src),
         description: `tun ${formatIp6(dst)}.${dstPort}→${src.readUInt16BE(14).toString(16)}`,

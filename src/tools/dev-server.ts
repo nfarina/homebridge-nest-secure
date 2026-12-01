@@ -53,6 +53,7 @@ function loadNsrSettings(path: string): GuardSettings | undefined {
     bypassFeatureEnabled: d.bypass_feature_enabled !== false,
     appConfigComplete: d.app_configuration_complete !== false,
     deviceReady: d.device_ready !== false,
+    detects: [],
     keys,
   };
 }

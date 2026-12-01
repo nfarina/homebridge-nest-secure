@@ -149,9 +149,22 @@ CASE session key, `MaybeProbeSharedCaseWdm`) · decode SecurityOpenCloseTrait 0x
 AmbientMotionTrait 0x235A0201 → HomeKit ContactSensor / MotionSensor / Battery.
 Exit: opening a door flips a contact sensor in Home.
 
+**M4 — done (2026-12-01).** The Back Door Detect reports open/close live to Home; the Guard knows it
+as a peer (speaks "Back door is open", tracks it in its issue list).
+- SecurityOpenCloseTrait 0x235A020A field 1: **1 closed, 2 open, 3 uncalibrated**. A battery pull
+  clears the calibration: the Detect then reports 3 and sends no open/close changes until an
+  openCloseTest (DetectInstallationStateTrait 0x235A0205 command 1, `{1: 3}`), which the plugin sends
+  when `detect-test-mode` in its storage folder contains `openCloseTest`.
+- The Guard needs each Detect in PeerDevicesSettings, plus DeviceLocatedSettings and
+  SecurityChimeSettings 0x235A0250 per Detect and per-Detect intrusion rules; then it subscribes to 22
+  settings traits. Spoken names come from predefined annotations (located-settings tags 3/6/8).
+- The Detect subscribes to 9 settings traits; 0x235A0203, 0x235A0207 and 0x235A0243 are unknown and
+  left unanswered (empty structs are accepted with no visible effect).
+- TODO: run the openCloseTest automatically when a Detect reports 3; battery level.
+
 **Later / maybe:** Detect pairing to the fabric (`NSR: detect_enroll.py`); a full in-plugin
 enrollment (PASE initiator + `RegisterServicePairAccount` + `GetFabricConfig`) so NSR is no
-longer needed at all; Detect settings push (Pathlight, chime); battery ESR.
+longer needed at all; battery ESR.
 
 ## Enrollment
 

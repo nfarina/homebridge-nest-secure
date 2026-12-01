@@ -78,6 +78,75 @@
         "title": "Entry countdown (seconds)",
         "type": "integer",
         "default": 30
+      },
+      "detects": {
+        "title": "Nest Detects",
+        "type": "array",
+        "description": "Optional: every paired Detect appears in HomeKit; list one here to name and place it.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "nodeId": {
+              "title": "Detect node id",
+              "type": "string",
+              "required": true,
+              "pattern": "^[0-9a-fA-F]{16}$"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "placement": {
+              "title": "Placement",
+              "type": "string",
+              "default": "door",
+              "oneOf": [
+                {
+                  "title": "Door",
+                  "enum": [
+                    "door"
+                  ]
+                },
+                {
+                  "title": "Window",
+                  "enum": [
+                    "window"
+                  ]
+                },
+                {
+                  "title": "Wall",
+                  "enum": [
+                    "wall"
+                  ]
+                }
+              ]
+            },
+            "room": {
+              "title": "Room",
+              "type": "string"
+            },
+            "motion": {
+              "title": "Motion sensing",
+              "type": "boolean",
+              "default": true
+            },
+            "chime": {
+              "title": "Chime when opened",
+              "type": "boolean",
+              "default": true
+            },
+            "home": {
+              "title": "Alarm when opened in Home mode",
+              "type": "boolean",
+              "default": true
+            },
+            "away": {
+              "title": "Alarm when opened in Away mode",
+              "type": "boolean",
+              "default": true
+            }
+          }
+        }
       }
     }
   }

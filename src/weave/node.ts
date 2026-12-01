@@ -42,6 +42,8 @@ export interface Transport {
   peerNodeId?: bigint;
   /** TCP: the peer's IP address. */
   readonly remoteAddress?: string;
+  /** Arrived through a CASE-authenticated Weave tunnel: the sender is on that node's fabric. */
+  readonly viaTunnel?: boolean;
 }
 
 export const hex = (v: bigint) => '0x' + v.toString(16).padStart(16, '0');
@@ -127,6 +129,11 @@ export interface WeaveNodeOptions {
   credentialsFor(endpointId: bigint): EndpointCredentials | undefined;
   /** Node ids allowed to establish CASE sessions. Empty: allow any (logged). */
   allowedPeers?: Set<bigint>;
+  /**
+   * Also accept CASE from nodes reaching us through a tunnel (Detects behind the Guard: only devices
+   * joined to the Guard's fabric are routed there). Called with the new node id.
+   */
+  acceptTunneledPeer?: (peer: bigint) => boolean;
   log: Logger;
 }
 
@@ -381,7 +388,8 @@ export class WeaveNode extends EventEmitter<WeaveNodeEvents> {
           peerNodeId,
           verifyPeer: (cert: WeaveCertificate, peer: bigint) => {
             if (cert.subjectId !== peer) throw new CaseError(`certificate subject ${cert.subjectId?.toString(16)} ≠ sender ${hex(peer)}`);
-            if (allowed && allowed.size > 0 && !allowed.has(peer)) throw new CaseError(`node ${hex(peer)} not in allowed peers`);
+            const tunneledOk = transport.viaTunnel === true && (this.opts.acceptTunneledPeer?.(peer) ?? false);
+            if (allowed && allowed.size > 0 && !allowed.has(peer) && !tunneledOk) throw new CaseError(`node ${hex(peer)} not in allowed peers`);
             if (!allowed || allowed.size === 0) this.log.warn(`accepting CASE from ${hex(peer)} (no allowedPeers configured)`);
           },
         });

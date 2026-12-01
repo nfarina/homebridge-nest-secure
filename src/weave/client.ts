@@ -6,6 +6,7 @@ import { connect, type Socket } from 'node:net';
 import { randomInt } from 'node:crypto';
 import { CaseInitiator, type CaseSession } from './case';
 import { PaseInitiator } from './pase';
+import { PaseInitiatorEC } from './pase-ec';
 import type { EndpointCredentials } from './cert';
 import { CASEConfig, CommonMsg, Profile, SecurityMsg } from './constants';
 import {
@@ -19,6 +20,17 @@ import {
   TcpDeframer,
   type WeaveMessage,
 } from './message';
+
+const ANY_NODE_ID = 0xffffffffffffffffn;
+/** IdentifyRequest matching any device: fabric any, modes 0, vendor any, product any. */
+export const IDENTIFY_ANY = Buffer.from('ffffffffffffffff00000000ffffffff', 'hex');
+export const DeviceControlMsg = {
+  ArmFailSafe: 2,
+  DisarmFailSafe: 3,
+  DisableConnectionMonitor: 5,
+  RemotePassiveRendezvous: 6,
+  RemoteConnectionComplete: 7,
+} as const;
 
 export class WeaveStatusError extends Error {
   constructor(
@@ -41,7 +53,8 @@ export class WeaveClient {
   private constructor(
     private readonly socket: Socket,
     readonly localNodeId: bigint,
-    readonly peerNodeId: bigint,
+    /** Changes after a Remote Passive Rendezvous: the connection then leads to the joined device. */
+    public peerNodeId: bigint,
   ) {
     socket.on('data', (d: Buffer) => {
       for (const m of this.deframer.push(d)) this.deliver(m);
@@ -157,12 +170,15 @@ export class WeaveClient {
     return this.session;
   }
 
-  /** Establish a PASE session with the device's Entry Key (pairing code). */
-  async establishPase(entryKey: string): Promise<void> {
-    const pase = new PaseInitiator(entryKey, this.localNodeId, this.peerNodeId);
+  /**
+   * Establish a PASE session with the device's Entry Key (pairing code). Config1 (MODP J-PAKE) works
+   * with the Guard; Detects only accept Config4 (EC-JPAKE secp224r1), and take a while to compute it.
+   */
+  async establishPase(entryKey: string, config: 1 | 4 = 1): Promise<void> {
+    const pase = config === 4 ? new PaseInitiatorEC(entryKey, this.localNodeId, this.peerNodeId) : new PaseInitiator(entryKey, this.localNodeId, this.peerNodeId);
     const ex = this.exchangeId++ & 0xffff;
     const expect = async (type: number) => {
-      const m = await this.receive(20000);
+      const m = await this.receive(60000);
       if (m.profileId !== Profile.Security || m.messageType !== type) {
         throw new Error(`unexpected PASE reply profile=0x${m.profileId.toString(16)} type=${m.messageType} (wanted ${type})`);
       }
@@ -181,6 +197,54 @@ export class WeaveClient {
       keys: pase.keys!,
       peerCertificate: undefined as never,
     };
+  }
+
+  private async receiveOn(exchangeId: number, timeoutMs: number): Promise<WeaveMessage> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const m = await this.receive(Math.max(1, deadline - Date.now()));
+      if (m.exchangeId === exchangeId) return m;
+    }
+  }
+
+  /**
+   * Remote Passive Rendezvous (DeviceControl): ask the connected device (the Guard, already
+   * authenticated) to wait for a joining device and splice it onto this TCP connection. Resolves once
+   * the Guard sends RemoteConnectionComplete; from then on this connection talks to the joined device,
+   * unauthenticated: call identifyJoinedDevice(), then establishPase() with its Entry Key.
+   */
+  async remotePassiveRendezvous(rendezvousSec: number, inactivitySec: number, onWaiting?: () => void): Promise<void> {
+    if (!this.session) throw new Error('authenticate with the assisting device first');
+    // The assisting device drops idle incoming connections after 15 s (OpenWeave's default) unless
+    // connection monitoring is disabled, which also clears the idle timeout.
+    await this.request(Profile.DeviceControl, DeviceControlMsg.DisableConnectionMonitor, Buffer.alloc(0));
+    const ex = this.exchangeId++ & 0xffff;
+    const req = Buffer.alloc(20); // rendezvous timeout, inactivity timeout, filter address (:: = any)
+    req.writeUInt16LE(rendezvousSec, 0);
+    req.writeUInt16LE(inactivitySec, 2);
+    this.send(ex, Profile.DeviceControl, DeviceControlMsg.RemotePassiveRendezvous, req, true);
+    await this.receiveOn(ex, 15000); // StatusReport success (receive() throws on failure)
+    onWaiting?.();
+    const m = await this.receiveOn(ex, (rendezvousSec + 15) * 1000);
+    if (m.profileId !== Profile.DeviceControl || m.messageType !== DeviceControlMsg.RemoteConnectionComplete) {
+      throw new Error(`unexpected rendezvous reply profile=0x${m.profileId.toString(16)} type=${m.messageType}`);
+    }
+    this.session = undefined;
+    this.peerNodeId = ANY_NODE_ID;
+  }
+
+  /** After a rendezvous: unsecured Identify to the any-node id; adopts the device's node id as peer. */
+  async identifyJoinedDevice(): Promise<{ nodeId: bigint; descriptor: Uint8Array }> {
+    const ex = this.exchangeId++ & 0xffff;
+    this.peerNodeId = ANY_NODE_ID;
+    this.send(ex, Profile.DeviceDescription, 1, IDENTIFY_ANY, false);
+    const m = await this.receiveOn(ex, 10000);
+    if (m.profileId !== Profile.DeviceDescription || m.messageType !== 2) {
+      throw new Error(`unexpected Identify reply profile=0x${m.profileId.toString(16)} type=${m.messageType}`);
+    }
+    if (m.sourceNodeId === undefined) throw new Error('Identify reply carries no source node id');
+    this.peerNodeId = m.sourceNodeId;
+    return { nodeId: m.sourceNodeId, descriptor: m.payload };
   }
 
   /** Encrypted request on a new exchange; resolves with the first reply on it. */
