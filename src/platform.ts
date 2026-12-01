@@ -4,8 +4,6 @@ import type { API, Characteristic, DynamicPlatformPlugin, Logging, PlatformAcces
 import { loadEndpointCredentials, type EndpointCredentials } from './weave/cert';
 import { ServiceEndpoint } from './weave/constants';
 import { WeaveServer } from './weave/server';
-import type { CaseSession } from './weave/case';
-import type { Transport } from './weave/node';
 import { GuardService, type GuardState } from './guard/service';
 import { KeyStore } from './guard/keystore';
 import { fetchFabricSecret } from './guard/fabric';
@@ -82,29 +80,28 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     this.keystore = new KeyStore(join(this.api.user.storagePath(), 'nest-secure', `${c.guardNodeId.toLowerCase()}.keys.json`));
 
     const host = c.advertiseHost;
+    // Enrolled by our CLI: everything on one port. (NSR-enrolled Guards use directory 11096, pairing 11097.)
     const gatewayPort = c.gatewayPort ?? 11095;
-    const directoryPort = c.directoryPort ?? 11096;
+    const directoryPort = c.directoryPort ?? gatewayPort;
     this.server = new WeaveServer({
       credentialsFor: (id) => creds.get(id),
       directoryEntries: () => [
         { endpointId: ServiceEndpoint.Tunnel, host, port: gatewayPort },
         { endpointId: ServiceEndpoint.Router, host, port: gatewayPort },
-        { endpointId: ServiceEndpoint.Pairing, host, port: c.pairingPort ?? 11097 },
+        { endpointId: ServiceEndpoint.Pairing, host, port: c.pairingPort ?? gatewayPort },
         { endpointId: ServiceEndpoint.Wdm, host, port: gatewayPort },
         { endpointId: ServiceEndpoint.TimeSync, host, port: gatewayPort },
       ],
       allowedPeers: new Set([guardNodeId]),
       log: { info: (m) => this.log.info(m), warn: (m) => this.log.warn(m), debug: (m) => this.log.debug(m) },
+      // Read the fabric secret (needed for PINs) when the Guard opens its tunnel, unless we already have
+      // it for this fabric (a factory reset + re-enrollment creates a new fabric).
+      onTunnelOpen: ({ peerNodeId, fabricId, remoteAddress }) => {
+        if (peerNodeId === guardNodeId && remoteAddress) void this.ensureFabricSecret(remoteAddress, guardNodeId, accessToken, fabricId);
+      },
     });
     this.guard = new GuardService(this.server.node, guardNodeId, () => this.settings());
     this.guard.on('state', (s) => this.updateAccessory(s));
-
-    // Read the fabric secret (needed for PINs) the first time the Guard opens a tunnel to us.
-    this.server.node.on('session', (session: CaseSession, transport: Transport) => {
-      if (session.peerNodeId === guardNodeId && session.localNodeId === ServiceEndpoint.Tunnel && transport.remoteAddress) {
-        void this.ensureFabricSecret(transport.remoteAddress, guardNodeId, accessToken);
-      }
-    });
 
     await this.server.listenTcp(directoryPort);
     if (gatewayPort !== directoryPort) await this.server.listenTcp(gatewayPort);
@@ -112,11 +109,21 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     this.setupAccessory();
   }
 
-  private async ensureFabricSecret(host: string, guard: bigint, accessToken: EndpointCredentials): Promise<void> {
-    if (!this.keystore || this.keystore.hasFabricSecret || this.fetchingSecret) return;
+  private async ensureFabricSecret(host: string, guard: bigint, accessToken: EndpointCredentials, fabricId?: bigint): Promise<void> {
+    if (!this.keystore || this.keystore.hasFabricSecret(fabricId) || this.fetchingSecret) return;
     this.fetchingSecret = true;
     try {
-      this.keystore.setFabricSecret(await fetchFabricSecret(host, guard, accessToken));
+      // Right after enrollment the Guard answers Busy (Common 0x40) for a while; keep trying.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          this.keystore.setFabricSecret(await fetchFabricSecret(host, guard, accessToken), fabricId);
+          break;
+        } catch (e) {
+          if (attempt >= 8) throw e;
+          this.log.debug(`fabric secret not available yet (${(e as Error).message}); retrying in 15 s`);
+          await new Promise((r) => setTimeout(r, 15000));
+        }
+      }
       this.log.info('Read the fabric secret from the Guard; pushing keypad passcodes');
       this.guard?.pushSettings();
     } catch (e) {

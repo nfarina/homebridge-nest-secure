@@ -5,27 +5,80 @@
   "schema": {
     "type": "object",
     "properties": {
-      "name": { "title": "Name", "type": "string", "default": "Nest Guard" },
-      "guardNodeId": { "title": "Guard node id", "type": "string", "required": true, "pattern": "^[0-9a-fA-F]{16}$", "description": "16 hex digits, e.g. from the Bluetooth setup tool." },
-      "identityDir": { "title": "Service identity directory", "type": "string", "required": true, "description": "Certificates and keys written at enrollment (directory.weave, tunnel.weave, …, access-token.cert)." },
-      "advertiseHost": { "title": "This host's LAN address", "type": "string", "required": true, "description": "Must match the address in the Guard's service config." },
-      "directoryPort": { "title": "Directory port", "type": "integer", "default": 11096 },
-      "gatewayPort": { "title": "Gateway port", "type": "integer", "default": 11095 },
+      "name": {
+        "title": "Name",
+        "type": "string",
+        "default": "Nest Guard"
+      },
+      "guardNodeId": {
+        "title": "Guard node id",
+        "type": "string",
+        "required": true,
+        "pattern": "^[0-9a-fA-F]{16}$",
+        "description": "16 hex digits, e.g. from the Bluetooth setup tool."
+      },
+      "identityDir": {
+        "title": "Service identity directory",
+        "type": "string",
+        "required": true,
+        "description": "Certificates and keys written at enrollment (directory.weave, tunnel.weave, \u2026, access-token.cert)."
+      },
+      "advertiseHost": {
+        "title": "This host's LAN address",
+        "type": "string",
+        "required": true,
+        "description": "Must match the address in the Guard's service config."
+      },
+      "directoryPort": {
+        "title": "Directory port",
+        "type": "integer",
+        "description": "Only for Guards enrolled by nest-secure-resurrection (11096). Defaults to the gateway port."
+      },
+      "gatewayPort": {
+        "title": "Weave port",
+        "type": "integer",
+        "default": 11095
+      },
       "users": {
         "title": "Keypad users",
         "type": "array",
         "items": {
           "type": "object",
           "properties": {
-            "name": { "title": "Name", "type": "string", "required": true },
-            "pin": { "title": "Passcode (4–8 digits)", "type": "string", "required": true, "pattern": "^[0-9]{4,8}$" },
-            "enabled": { "title": "Enabled", "type": "boolean", "default": true }
+            "name": {
+              "title": "Name",
+              "type": "string",
+              "required": true
+            },
+            "pin": {
+              "title": "Passcode (4\u20138 digits)",
+              "type": "string",
+              "required": true,
+              "pattern": "^[0-9]{4,8}$"
+            },
+            "enabled": {
+              "title": "Enabled",
+              "type": "boolean",
+              "default": true
+            }
           }
         }
       },
-      "timezone": { "title": "Time zone (IANA)", "type": "string", "description": "Defaults to this host's time zone." },
-      "exitAllowanceSec": { "title": "Exit countdown (seconds)", "type": "integer", "default": 60 },
-      "entryAllowanceSec": { "title": "Entry countdown (seconds)", "type": "integer", "default": 30 }
+      "timezone": {
+        "title": "Time zone (IANA)",
+        "type": "string",
+        "description": "Defaults to this host's time zone."
+      },
+      "exitAllowanceSec": {
+        "title": "Exit countdown (seconds)",
+        "type": "integer",
+        "default": 60
+      },
+      "entryAllowanceSec": {
+        "title": "Entry countdown (seconds)",
+        "type": "integer",
+        "default": 30
+      }
     }
   }
 }

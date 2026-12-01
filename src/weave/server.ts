@@ -14,6 +14,7 @@ import { buildUdp6, formatIp6, nodeIdFromInterfaceId, parseUdp6, subnetOf, WEAVE
 import { encodeMessage, EncryptionType, frameTcp, HeaderFlag, TcpDeframer, type WeaveMessage } from './message';
 import { hex, WeaveNode, type Inbound, type Logger, type Transport } from './node';
 import type { CaseSession } from './case';
+import { decodePairDeviceToAccount, PROFILE_SERVICE_PROVISIONING, ProvisioningMsg } from '../enroll/provisioning';
 
 export const TunnelMsg = {
   Open: 0x01,
@@ -31,6 +32,8 @@ export interface WeaveServerOptions {
   directoryEntries(): DirectoryEntry[];
   allowedPeers?: Set<bigint>;
   log: Logger;
+  /** Called when a node opens its tunnel (fabric id from TunnelOpenV2, peer IP from the connection). */
+  onTunnelOpen?(info: { peerNodeId: bigint; fabricId?: bigint; remoteAddress?: string; session: CaseSession }): void;
 }
 
 class TcpConnection implements Transport {
@@ -65,6 +68,7 @@ export class WeaveServer {
     this.node = new WeaveNode({ credentialsFor: opts.credentialsFor, allowedPeers: opts.allowedPeers, log: opts.log });
     this.node.handle(Profile.ServiceDirectory, (inb) => this.onDirectory(inb));
     this.node.handle(PROFILE_TUNNELING, (inb) => this.onTunnelControl(inb));
+    this.node.handle(PROFILE_SERVICE_PROVISIONING, (inb) => this.onPairing(inb));
   }
 
   get log(): Logger {
@@ -115,6 +119,35 @@ export class WeaveServer {
   }
 
   // -------------------------------------------------------------------------
+  // Pairing endpoint: the Guard confirms its account binding during RegisterServicePairAccount.
+  // CASE has already authenticated it against the allowlist, so we accept.
+  // -------------------------------------------------------------------------
+
+  private onPairing(inb: Inbound): void {
+    if (inb.msg.messageType === ProvisioningMsg.UnpairDeviceFromAccount) {
+      this.log.info(`Guard ${hex(inb.peerNodeId)} unpaired from its account`);
+      inb.status(Profile.Common, CommonStatus.Success);
+      return;
+    }
+    if (inb.msg.messageType !== ProvisioningMsg.PairDeviceToAccount) {
+      inb.status(Profile.Common, CommonStatus.UnsupportedMessage);
+      return;
+    }
+    if (!inb.session) {
+      inb.status(Profile.Common, CommonStatus.AccessDenied, { plaintext: true });
+      return;
+    }
+    try {
+      const m = decodePairDeviceToAccount(inb.msg.payload);
+      this.log.info(`Guard ${hex(inb.peerNodeId)} paired to account "${m.accountId}" (fabric ${m.fabricId.toString(16).padStart(16, '0')})`);
+      inb.status(Profile.Common, CommonStatus.Success);
+    } catch (e) {
+      this.log.warn(`bad PairDeviceToAccount: ${(e as Error).message}`);
+      inb.status(Profile.Common, CommonStatus.BadRequest);
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Tunnel
   // -------------------------------------------------------------------------
 
@@ -134,8 +167,12 @@ export class WeaveServer {
           info = ` role=${roles[p[0]] ?? p[0]} type=${p[1]} srcIntf=${p[2]} liveness=${p[3]}/${p.readUInt16LE(4)}s`;
         }
         conn.tunnel = { session: inb.session, flows: new Map() };
-        this.log.info(`tunnel open from ${hex(inb.peerNodeId)}${info} (${conn.description})`);
+        // TunnelOpenV2: role, type, src interface, liveness strategy (1 byte each), liveness timeout LE16, fabric id LE64, routes…
+        const fabricOff = inb.msg.messageType === TunnelMsg.OpenV2 ? 6 : 0;
+        const fabricId = p.length >= fabricOff + 8 ? p.readBigUInt64LE(fabricOff) : undefined;
+        this.log.info(`tunnel open from ${hex(inb.peerNodeId)}${info}${fabricId ? ` fabric=${fabricId.toString(16)}` : ''} (${conn.description})`);
         inb.status(Profile.Common, CommonStatus.Success);
+        this.opts.onTunnelOpen?.({ peerNodeId: inb.peerNodeId, fabricId, remoteAddress: conn.remoteAddress, session: inb.session });
         break;
       }
       case TunnelMsg.RouteUpdate:

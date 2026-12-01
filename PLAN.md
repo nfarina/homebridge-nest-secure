@@ -112,12 +112,21 @@ SecurityArmTrait 0x235a0303 schema v5, command 1, args {1: mode, 2: {1: 4 (remot
 ResourceId}}. The Guard answers CustomCommandResponse (0x2a). Home shows "Arming…" during the exit
 countdown, then Away/Stay; disarm works (iOS requires an unlocked device).
 
-**Next, before M4 — move to the Pi.** The Guard's service config names this Mac (directory
-192.168.1.74:11096), so it has to be re-enrolled with the Pi's address. Quickest: re-pair with NSR's
-wizard advertising the Pi, with the plugin's directory pointing the pairing endpoint at NSR's pairing
-container. Cleaner: implement the pairing endpoint (PairDeviceToAccount) and an enrollment CLI in this
-repo (BLE/PASE + CreateFabric + Wi-Fi + RegisterServicePairAccount, PKI generation), so NSR isn't
-needed at all.
+**Own enrollment — done (2026-12-01), except PKI generation.** `dist/tools/enroll.js` (PASE in
+TypeScript over the LAN, service config builder, Unregister/RegisterServicePairAccount) plus the
+plugin's pairing endpoint enrolled a factory-reset Guard end to end; `tools/ble-setup/` (fixed Python
+BLE tool) puts a reset Guard on Wi-Fi. Everything runs on one port (11095). Learned:
+- Over PASE the Guard refuses UnregisterService (AccessDenied) whether or not it has a service;
+  unregister needs a CASE session with the access token of the service it's registered to.
+- After its service changes the Guard closes connections and answers Busy (Common 0x40) for a while.
+  An interrupted RegisterServicePairAccount can leave it Busy indefinitely; a factory reset clears it.
+- The Guard also answers GetFabricConfig with Busy right after enrollment; the plugin retries.
+- The Guard drops an idle BLE link quickly (while a user types Wi-Fi credentials).
+- A factory reset creates a new fabric (and fabric secret); the plugin keys its stored secret by the
+  fabric id from TunnelOpenV2 and re-reads it when that changes.
+
+**Still uses NSR output: the PKI** (CA, endpoint certs, access token in `identityDir`). Next: generate
+it ourselves (Weave certificate TLV plus the X.509 TBS encoding its signatures cover), then deploy to the Pi.
 
 **Loose ends:** BDX log upload (the Guard retries SendInit every minute; unanswered), Time sync, a
 "Guard offline" fault when the tunnel drops, Guard cert chain validation (allowlist only today).

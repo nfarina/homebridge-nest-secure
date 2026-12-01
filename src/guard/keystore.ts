@@ -9,6 +9,8 @@ import type { GuardKeys } from './settings';
 
 interface Stored {
   fabricSecret?: string;
+  /** Fabric the secret belongs to (hex). */
+  fabricId?: string;
   epochKey: string;
   masterKeyPhysical: string;
   masterKeyStructure: string;
@@ -43,12 +45,16 @@ export class KeyStore {
     chmodSync(this.path, 0o600);
   }
 
-  get hasFabricSecret(): boolean {
-    return !!this.data.fabricSecret;
+  /** True if we hold the secret for this fabric (any secret if the fabric isn't known). */
+  hasFabricSecret(fabricId?: bigint): boolean {
+    if (!this.data.fabricSecret) return false;
+    if (fabricId === undefined) return true;
+    return this.data.fabricId !== undefined && BigInt('0x' + this.data.fabricId) === fabricId;
   }
 
-  setFabricSecret(secret: Buffer): void {
+  setFabricSecret(secret: Buffer, fabricId?: bigint): void {
     this.data.fabricSecret = secret.toString('hex');
+    this.data.fabricId = fabricId?.toString(16);
     this.save();
   }
 

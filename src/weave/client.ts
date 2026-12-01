@@ -5,6 +5,7 @@
 import { connect, type Socket } from 'node:net';
 import { randomInt } from 'node:crypto';
 import { CaseInitiator, type CaseSession } from './case';
+import { PaseInitiator } from './pase';
 import type { EndpointCredentials } from './cert';
 import { CASEConfig, CommonMsg, Profile, SecurityMsg } from './constants';
 import {
@@ -52,7 +53,23 @@ export class WeaveClient {
     socket.on('error', () => undefined);
   }
 
-  static async connect(host: string, port: number, localNodeId: bigint, peerNodeId: bigint, timeoutMs = 10000): Promise<WeaveClient> {
+  /**
+   * Connect, retrying short attempts for up to `timeoutMs`: a Guard in Wi-Fi power-save often
+   * misses the first SYNs (NSR's wake_guard does the same).
+   */
+  static async connect(host: string, port: number, localNodeId: bigint, peerNodeId: bigint, timeoutMs = 30000): Promise<WeaveClient> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        return await WeaveClient.connectOnce(host, port, localNodeId, peerNodeId, Math.min(3000, Math.max(500, deadline - Date.now())));
+      } catch (e) {
+        if (Date.now() >= deadline) throw e;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  }
+
+  private static async connectOnce(host: string, port: number, localNodeId: bigint, peerNodeId: bigint, timeoutMs: number): Promise<WeaveClient> {
     const socket = connect(port, host);
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => {
@@ -138,6 +155,32 @@ export class WeaveClient {
     this.send(ex, Profile.Security, SecurityMsg.CASEInitiatorKeyConfirm, confirm, false);
     this.session = init.session!;
     return this.session;
+  }
+
+  /** Establish a PASE session with the device's Entry Key (pairing code). */
+  async establishPase(entryKey: string): Promise<void> {
+    const pase = new PaseInitiator(entryKey, this.localNodeId, this.peerNodeId);
+    const ex = this.exchangeId++ & 0xffff;
+    const expect = async (type: number) => {
+      const m = await this.receive(20000);
+      if (m.profileId !== Profile.Security || m.messageType !== type) {
+        throw new Error(`unexpected PASE reply profile=0x${m.profileId.toString(16)} type=${m.messageType} (wanted ${type})`);
+      }
+      return m.payload;
+    };
+    this.send(ex, Profile.Security, 1, pase.step1(), false);
+    const r1 = await expect(2);
+    const r2 = await expect(3);
+    this.send(ex, Profile.Security, 4, pase.step2(r1, r2), false);
+    pase.finish(await expect(5));
+    this.session = {
+      keyId: pase.keyId,
+      peerNodeId: this.peerNodeId,
+      localNodeId: this.localNodeId,
+      config: 0,
+      keys: pase.keys!,
+      peerCertificate: undefined as never,
+    };
   }
 
   /** Encrypted request on a new exchange; resolves with the first reply on it. */
