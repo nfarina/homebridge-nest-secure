@@ -39,6 +39,8 @@ export const DetectTrait = {
   OpenClose: 0x235a020a,
   Button: 0x235a0214,
   InstallationState: 0x235a0205,
+  /** Hourly battery samples (events): {1: volts Q14, 2: °C ×100, 3: temperature-compensated volts Q14, 4: ESR Ω Q12}. */
+  BatteryAlgoLog: 0x235a0240,
 } as const;
 
 /** DetectInstallationStateTrait test modes (NSR /detects/<id>/test-mode). */
@@ -46,6 +48,16 @@ export const DetectTestMode = { idle: 1, placementGuidance: 2, openCloseTest: 3,
 
 /** How long a motion event keeps HomeKit's MotionDetected on. */
 const MOTION_HOLD_MS = 30000;
+/** Least time between automatic open/close calibrations of one Detect. */
+const CALIBRATE_RETRY_MS = 60 * 60 * 1000;
+
+/** A battery sample from BatteryAlgoLogTrait (fixed-point scales from NSR). */
+export interface DetectBattery {
+  volts: number;
+  ohms?: number;
+  /** When the Detect took the sample (ms since epoch). */
+  atMs: number;
+}
 
 export interface DetectState {
   nodeId: bigint;
@@ -53,6 +65,11 @@ export interface DetectState {
   open?: boolean;
   motion: boolean;
   tampered?: boolean;
+  /** Its open/close sensor needs an openCloseTest (it reports 3 after losing power). */
+  uncalibrated?: boolean;
+  battery?: DetectBattery;
+  /** BatteryPowerSourceTrait replacement indicator: 1 not needed, 2 soon, 3 now. */
+  batteryReplace?: number;
   lastSeenMs?: number;
   traits: Map<number, TlvElement>;
 }
@@ -75,6 +92,7 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
   readonly detects = new Map<bigint, DetectState>();
   private readonly links = new Map<bigint, Link>();
   private readonly motionTimers = new Map<bigint, NodeJS.Timeout>();
+  private readonly calibratedAt = new Map<bigint, number>();
   private dataVersion = BigInt(Date.now());
 
   constructor(
@@ -254,7 +272,9 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
 
   describe(s: DetectState): string {
     const o = s.open === undefined ? '?' : s.open ? 'open' : 'closed';
-    return `${o}${s.motion ? ', motion' : ''}${s.tampered ? ', TAMPERED' : ''}`;
+    const battery = s.battery ? `, battery ${s.battery.volts.toFixed(2)} V` : '';
+    const low = (s.batteryReplace ?? 1) > 1 ? ' (replace)' : '';
+    return `${o}${s.uncalibrated ? ' (uncalibrated)' : ''}${s.motion ? ', motion' : ''}${s.tampered ? ', TAMPERED' : ''}${battery}${low}`;
   }
 
   /** `initial`: the burst answering our subscription, whose events are history (not live motion). */
@@ -287,6 +307,10 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
       if (profile === undefined) continue;
       this.log.debug(`Detect ${hex(id)} event on 0x${profile.toString(16)} type ${asNumber(field(ev, 17)) ?? '?'}`);
       if (initial && profile === DetectTrait.AmbientMotion) continue;
+      if (profile === DetectTrait.BatteryAlgoLog) {
+        this.applyBattery(s, data, asNumber(field(ev, 12)));
+        continue;
+      }
       this.applyTrait(s, profile, data, true);
     }
     const after = this.describe(s);
@@ -294,6 +318,27 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
       this.log.info(`Detect ${hex(id)}: ${after}`);
       this.emit('state', s);
     }
+    if (s.uncalibrated) this.calibrate(id);
+  }
+
+  /** Run the open/close test, which makes an uncalibrated Detect relearn its magnet (at most hourly). */
+  private calibrate(id: bigint): void {
+    const last = this.calibratedAt.get(id);
+    if (last !== undefined && Date.now() - last < CALIBRATE_RETRY_MS) return;
+    this.calibratedAt.set(id, Date.now());
+    this.log.info(`Detect ${hex(id)} is uncalibrated (new battery?); running its open/close test`);
+    this.setTestMode(id, 'openCloseTest').catch((e: Error) => this.log.warn(`could not calibrate Detect ${hex(id)}: ${e.message}`));
+  }
+
+  private applyBattery(s: DetectState, data: TlvElement | undefined, atMs = Date.now()): void {
+    if (!data) return;
+    const raw = asNumber(field(data, 3)) || asNumber(field(data, 1));
+    if (!raw) return;
+    const volts = raw / 16384;
+    if (volts < 1 || volts > 4.5) return;
+    if (s.battery && s.battery.atMs > atMs) return; // older history
+    const esr = asNumber(field(data, 4));
+    s.battery = { volts, ohms: esr ? esr / 4096 : undefined, atMs };
   }
 
   private applyTrait(s: DetectState, profile: number, data: TlvElement | undefined, isEvent: boolean): void {
@@ -303,6 +348,10 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
         // 1 closed, 2 open; 3 = uncalibrated (until an openCloseTest). Events read {1: new, 2: old}.
         if (v === 1) s.open = false;
         else if (v === 2) s.open = true;
+        if (v !== undefined) s.uncalibrated = v === 3;
+        break;
+      case DetectTrait.BatteryPowerSource:
+        if (!isEvent) s.batteryReplace = asNumber(field(data!, 32)) ?? s.batteryReplace;
         break;
       case DetectTrait.Tamper:
         if (v === 1) s.tampered = false;

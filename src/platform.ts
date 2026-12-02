@@ -48,7 +48,7 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
   private server?: WeaveServer;
   private guard?: GuardService;
   private detectHub?: DetectHub;
-  private readonly detectServices = new Map<bigint, { contact: Service; motion: Service }>();
+  private readonly detectServices = new Map<bigint, DetectServices>();
   private keystore?: KeyStore;
   private fetchingSecret = false;
 
@@ -282,7 +282,7 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     (svc.getCharacteristic(C.StatusTampered) as Characteristic).updateValue(C.StatusTampered.NOT_TAMPERED);
   }
 
-  private setupDetect(id: bigint): { contact: Service; motion: Service } {
+  private setupDetect(id: bigint): DetectServices {
     const existing = this.detectServices.get(id);
     if (existing) return existing;
     const { hap } = this.api;
@@ -308,13 +308,18 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
       .setCharacteristic(hap.Characteristic.SerialNumber, hexId);
     const contact = accessory.getService(hap.Service.ContactSensor) ?? accessory.addService(hap.Service.ContactSensor, name);
     const motion = accessory.getService(hap.Service.MotionSensor) ?? accessory.addService(hap.Service.MotionSensor, `${name} Motion`);
-    const svcs = { contact, motion };
+    const battery = accessory.getService(hap.Service.Battery) ?? accessory.addService(hap.Service.Battery, `${name} Battery`);
+    battery.getCharacteristic(hap.Characteristic.ChargingState).updateValue(hap.Characteristic.ChargingState.NOT_CHARGEABLE);
+    const svcs = { accessory, contact, motion, battery };
     this.detectServices.set(id, svcs);
+    // Battery samples arrive hourly; show the last one we saw until then.
+    const saved = accessory.context.battery as { volts: number } | undefined;
+    if (saved) this.updateBattery(svcs, saved.volts, false);
     return svcs;
   }
 
   /**
-   * Diagnostic: writing a test mode name (openCloseTest, pirTest, placementGuidance, idle) to
+   * Manual trigger: writing a test mode name (openCloseTest, pirTest, placementGuidance, idle) to
    * <storage>/nest-secure/detect-test-mode sends it to every connected Detect.
    */
   private watchTestModeTrigger(): void {
@@ -344,5 +349,36 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     contact.getCharacteristic(C.StatusActive).updateValue(s.online);
     motion.getCharacteristic(C.MotionDetected).updateValue(s.motion);
     motion.getCharacteristic(C.StatusActive).updateValue(s.online);
+    if (s.battery || s.batteryReplace) {
+      const svcs = this.setupDetect(s.nodeId);
+      const volts = s.battery?.volts ?? (svcs.accessory.context.battery as { volts: number } | undefined)?.volts;
+      this.updateBattery(svcs, volts, (s.batteryReplace ?? 1) > 1);
+      if (s.battery && s.battery.volts !== svcs.accessory.context.battery?.volts) {
+        svcs.accessory.context.battery = { volts: s.battery.volts, atMs: s.battery.atMs };
+        this.api.updatePlatformAccessories([svcs.accessory]);
+      }
+    }
+  }
+
+  /** CR123A: about 3.2 V fresh; Detects misbehave below about 2.6 V (NSR's battery notes). */
+  private updateBattery({ battery }: DetectServices, volts: number | undefined, replace: boolean): void {
+    const { Characteristic: C } = this.api.hap;
+    if (volts !== undefined) {
+      const pct = Math.round(((volts - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V)) * 100);
+      battery.getCharacteristic(C.BatteryLevel).updateValue(Math.max(0, Math.min(100, pct)));
+    }
+    const low = replace || (volts !== undefined && volts < BATTERY_LOW_V);
+    battery.getCharacteristic(C.StatusLowBattery).updateValue(low ? C.StatusLowBattery.BATTERY_LEVEL_LOW : C.StatusLowBattery.BATTERY_LEVEL_NORMAL);
   }
 }
+
+interface DetectServices {
+  accessory: PlatformAccessory;
+  contact: Service;
+  motion: Service;
+  battery: Service;
+}
+
+const BATTERY_FULL_V = 3.1;
+const BATTERY_EMPTY_V = 2.6;
+const BATTERY_LOW_V = 2.8;
