@@ -63,6 +63,8 @@ export interface DetectState {
   nodeId: bigint;
   online: boolean;
   open?: boolean;
+  /** When the open/close reading we hold was taken (ms since epoch), from the Detect or the Guard. */
+  openAtMs?: number;
   motion: boolean;
   tampered?: boolean;
   /** Its open/close sensor needs an openCloseTest (it reports 3 after losing power). */
@@ -311,7 +313,7 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
         this.applyBattery(s, data, asNumber(field(ev, 12)));
         continue;
       }
-      this.applyTrait(s, profile, data, true);
+      this.applyTrait(s, profile, data, true, asNumber(field(ev, 12)));
     }
     const after = this.describe(s);
     if (before !== after) {
@@ -341,15 +343,35 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
     s.battery = { volts, ohms: esr ? esr / 4096 : undefined, atMs };
   }
 
-  private applyTrait(s: DetectState, profile: number, data: TlvElement | undefined, isEvent: boolean): void {
+  /**
+   * The Guard's record of this Detect's door (it gets the Detect's reports separately), which covers
+   * readings the Detect sent while its link to us was down. Older readings than ours are ignored.
+   */
+  applyGuardOpen(id: bigint, open: boolean, atMs: number): void {
+    const s = this.stateOf(id);
+    if (s.openAtMs !== undefined && atMs <= s.openAtMs) return;
+    s.openAtMs = atMs;
+    if (s.open === open) return;
+    s.open = open;
+    this.log.info(`Detect ${hex(id)}: ${this.describe(s)} (from the Guard)`);
+    this.emit('state', s);
+  }
+
+  private applyTrait(s: DetectState, profile: number, data: TlvElement | undefined, isEvent: boolean, atMs?: number): void {
     const v = data ? asNumber(field(data, 1)) : undefined;
     switch (profile) {
-      case DetectTrait.OpenClose:
+      case DetectTrait.OpenClose: {
         // 1 closed, 2 open; 3 = uncalibrated (until an openCloseTest). Events read {1: new, 2: old}.
-        if (v === 1) s.open = false;
-        else if (v === 2) s.open = true;
+        // Data carries its own timestamp (field 3); an event's is the event's.
+        const ts = (data && !isEvent ? asNumber(field(data, 3)) : undefined) ?? atMs ?? Date.now();
+        if (s.openAtMs !== undefined && ts < s.openAtMs) break; // the Guard already told us something newer
+        if (v === 1 || v === 2) {
+          s.open = v === 2;
+          s.openAtMs = ts;
+        }
         if (v !== undefined) s.uncalibrated = v === 3;
         break;
+      }
       case DetectTrait.BatteryPowerSource:
         if (!isEvent) s.batteryReplace = asNumber(field(data!, 32)) ?? s.batteryReplace;
         break;

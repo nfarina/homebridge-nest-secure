@@ -76,6 +76,16 @@ interface Link {
 export interface GuardServiceEvents {
   state: [state: GuardState];
   subscribed: [];
+  /** A sensor fact the Guard recorded (SecurityAlarmingTrait event 3), e.g. a Detect's door opening. */
+  fact: [fact: GuardFact];
+}
+
+/** Fact types: 1 door open, 3 door closed, 4 window open, 6 window closed, 7 Detect motion, 16/17 tamper/clear. */
+export interface GuardFact {
+  type: number;
+  nodeId: bigint;
+  /** When the sensor saw it (ms since epoch). */
+  atMs: number;
 }
 
 export class GuardService extends EventEmitter<GuardServiceEvents> {
@@ -186,6 +196,8 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
     const link = this.link;
     if (!link) return;
     let initial = 0;
+    // The initial burst replays recent facts; hand on only each sensor's latest, once subscribed.
+    const history = new Map<bigint, GuardFact>();
     this.node.startExchange(
       {
         transport: link.transport,
@@ -200,7 +212,7 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
       (inb) => {
         if (inb.msg.profileId === PROFILE_WDM && inb.msg.messageType === WdmMsg.NotificationRequest) {
           initial++;
-          this.applyNotification(inb.msg.payload);
+          this.applyNotification(inb.msg.payload, history);
           inb.status(Profile.Common, CommonStatus.Success);
         } else if (inb.msg.profileId === PROFILE_WDM && inb.msg.messageType === WdmMsg.SubscribeResponse) {
           const r = parseSubscribeResponse(inb.msg.payload);
@@ -209,6 +221,7 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
           this.log.info(`subscribed to Guard state (${initial} initial notifications${r.timeout ? `, timeout ${r.timeout}s` : ""})`);
           this.emit('subscribed');
           this.emit('state', this.state);
+          for (const f of history.values()) this.emit('fact', f);
         } else if (inb.msg.profileId === Profile.Common && inb.msg.messageType === CommonMsg.StatusReport) {
           const s = decodeStatusReport(inb.msg.payload);
           this.log.warn(`Guard refused our subscription: profile 0x${s.profileId.toString(16)} code 0x${s.statusCode.toString(16)}`);
@@ -218,7 +231,8 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
     );
   }
 
-  private applyNotification(payload: Uint8Array): void {
+  /** `history`: collect open/close facts there (latest per sensor) instead of emitting them. */
+  private applyNotification(payload: Uint8Array, history?: Map<bigint, GuardFact>): void {
     let n;
     try {
       n = parseNotification(payload);
@@ -230,6 +244,23 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
       `Guard notification: ` +
         [...n.dataElements.map((el) => `0x${el.profileId.toString(16)}${el.resourceId !== undefined && el.resourceId !== this.guardNodeId ? '@' + el.resourceId.toString(16) : ''}=${el.data ? fmtTlv(el.data) : '-'}`), ...n.events.map((ev) => `ev${fmtTlv(ev)}`)].join(' '),
     );
+    let lastProfile: number | undefined;
+    for (const ev of n.events) {
+      // Events after the first may omit the trait profile when it repeats.
+      const p = field(ev, 15);
+      const profile = p?.type === 'array' ? asNumber(p.value[0]) : (asNumber(p) ?? lastProfile);
+      lastProfile = profile;
+      if (profile !== GuardTrait.SecurityAlarming || asNumber(field(ev, 17)) !== 3) continue;
+      const data = field(ev, 50);
+      const fact = data && field(data, 1);
+      const type = fact && asNumber(field(fact, 1));
+      const nodeId = fact && asBigInt(field(fact, 2));
+      const at = fact && asBigInt(field(fact, 3));
+      if (type === undefined || nodeId === undefined) continue;
+      const f: GuardFact = { type, nodeId, atMs: at !== undefined ? Number(at) : Date.now() };
+      if (!history) this.emit('fact', f);
+      else if (type >= 1 && type <= 6 && f.atMs >= (history.get(nodeId)?.atMs ?? 0)) history.set(nodeId, f);
+    }
     let changed = false;
     for (const el of n.dataElements) {
       if (!el.data || (el.resourceId !== undefined && el.resourceId !== this.guardNodeId)) continue;

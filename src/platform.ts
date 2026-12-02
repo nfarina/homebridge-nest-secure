@@ -118,6 +118,12 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     this.watchTestModeTrigger();
     this.guard = new GuardService(this.server.node, guardNodeId, () => this.settings(), (inb) => this.detectHub?.onUnsolicited(inb));
     this.guard.on('state', (s) => this.updateAccessory(s));
+    this.guard.on('fact', (f) => {
+      if (!this.knownDetects().includes(f.nodeId)) return;
+      // Door/window open (1, 2, 4, 5) or closed (3, 6), as NSR reads them.
+      if ([1, 2, 4, 5].includes(f.type)) this.detectHub?.applyGuardOpen(f.nodeId, true, f.atMs);
+      else if ([3, 6].includes(f.type)) this.detectHub?.applyGuardOpen(f.nodeId, false, f.atMs);
+    });
 
     await this.server.listenTcp(directoryPort);
     if (gatewayPort !== directoryPort) await this.server.listenTcp(gatewayPort);
