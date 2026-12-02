@@ -4,7 +4,8 @@ import type { API, Characteristic, DynamicPlatformPlugin, Logging, PlatformAcces
 import { loadEndpointCredentials, type EndpointCredentials } from './weave/cert';
 import { ServiceEndpoint } from './weave/constants';
 import { WeaveServer } from './weave/server';
-import { GuardService, type GuardState } from './guard/service';
+import { GuardService, type ArmMode, type GuardState } from './guard/service';
+import { LatestWins } from './guard/latest-wins';
 import { KeyStore } from './guard/keystore';
 import { fetchFabricSecret } from './guard/fabric';
 import type { GuardDetect, GuardSettings } from './guard/settings';
@@ -225,6 +226,22 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
 
   private securityService?: Service;
 
+  /** HomeKit arm requests, one in flight at a time; a burst collapses to its latest request. */
+  private readonly armQueue = new LatestWins<ArmMode>(
+    async (mode) => {
+      const actor = this.config.users?.[0]?.name;
+      if (!this.guard || !this.keystore || !actor) throw new Error('Guard is not ready');
+      await this.guard.setArmMode(mode, this.keystore.userId(actor));
+    },
+    (mode) => {
+      const s = this.guard?.state;
+      const already = !!s && s.armMode === mode && s.alarmState === 'none' && s.panic === 'none';
+      if (already) this.log.info(`Guard is already in arm mode "${mode}"; not sending it again`);
+      return already;
+    },
+    (dropped, by) => this.log.info(`arm mode "${dropped}" replaced by "${by}" before it was sent`),
+  );
+
   private setupAccessory(): void {
     const { hap } = this.api;
     const uuid = hap.uuid.generate(`nest-secure-guard-${this.config.guardNodeId.toLowerCase()}`);
@@ -243,15 +260,16 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     const svc = accessory.getService(hap.Service.SecuritySystem) ?? accessory.addService(hap.Service.SecuritySystem);
     const Target = hap.Characteristic.SecuritySystemTargetState;
     svc.getCharacteristic(Target).setProps({ validValues: [Target.STAY_ARM, Target.AWAY_ARM, Target.DISARM] });
-    svc.getCharacteristic(Target).onSet(async (value) => {
+    svc.getCharacteristic(Target).onSet(async (value, _context, connection) => {
       const mode = value === Target.AWAY_ARM ? 'away' : value === Target.STAY_ARM ? 'home' : 'off';
-      const actor = this.config.users?.[0]?.name;
-      if (!this.guard || !this.keystore || !actor) {
+      const from = connection ? `${connection.remoteAddress.replace(/^::ffff:/, '')}${connection.username ? ` (${connection.username})` : ''}` : 'unknown';
+      this.log.info(`HomeKit asks for arm mode "${mode}" from ${from}`);
+      if (!this.guard || !this.keystore || !this.config.users?.[0]?.name) {
         this.log.warn('Cannot arm/disarm from HomeKit: configure at least one keypad user');
         throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
       }
       try {
-        await this.guard.setArmMode(mode, this.keystore.userId(actor));
+        await this.armQueue.submit(mode);
       } catch (e) {
         this.log.warn((e as Error).message);
         setTimeout(() => this.guard && this.updateAccessory(this.guard.state), 500);
