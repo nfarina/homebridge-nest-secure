@@ -50,6 +50,8 @@ export const DetectTestMode = { idle: 1, placementGuidance: 2, openCloseTest: 3,
 const MOTION_HOLD_MS = 30000;
 /** Least time between automatic open/close calibrations of one Detect. */
 const CALIBRATE_RETRY_MS = 60 * 60 * 1000;
+/** Time in each calibration step. */
+const CALIBRATE_STEP_MS = 5000;
 
 /** A battery sample from BatteryAlgoLogTrait (fixed-point scales from NSR). */
 export interface DetectBattery {
@@ -323,13 +325,29 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
     if (s.uncalibrated) this.calibrate(id);
   }
 
-  /** Run the open/close test, which makes an uncalibrated Detect relearn its magnet (at most hourly). */
+  /**
+   * Make an uncalibrated Detect relearn its magnet (at most hourly). The open/close test straight from
+   * uncalibrated left a factory-reset Detect reading "open" on a closed door; placement guidance, then
+   * the test, then idle (as done by hand) calibrated it correctly. Idle at the end, because the Detect
+   * can stay in a test mode (its light shows the magnet) afterwards.
+   */
   private calibrate(id: bigint): void {
     const last = this.calibratedAt.get(id);
     if (last !== undefined && Date.now() - last < CALIBRATE_RETRY_MS) return;
     this.calibratedAt.set(id, Date.now());
-    this.log.info(`Detect ${hex(id)} is uncalibrated (new battery?); running its open/close test`);
-    this.setTestMode(id, 'openCloseTest').catch((e: Error) => this.log.warn(`could not calibrate Detect ${hex(id)}: ${e.message}`));
+    this.log.info(`Detect ${hex(id)} is uncalibrated (new battery?); calibrating its open/close sensor`);
+    const pause = () => new Promise((r) => setTimeout(r, CALIBRATE_STEP_MS));
+    void (async () => {
+      try {
+        await this.setTestMode(id, 'placementGuidance');
+        await pause();
+        await this.setTestMode(id, 'openCloseTest');
+        await pause();
+        await this.setTestMode(id, 'idle');
+      } catch (e) {
+        this.log.warn(`could not calibrate Detect ${hex(id)}: ${(e as Error).message}`);
+      }
+    })();
   }
 
   private applyBattery(s: DetectState, data: TlvElement | undefined, atMs = Date.now()): void {

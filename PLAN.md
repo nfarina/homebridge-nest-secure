@@ -160,7 +160,11 @@ as a peer (speaks "Back door is open", tracks it in its issue list).
   settings traits. Spoken names come from predefined annotations (located-settings tags 3/6/8).
 - The Detect subscribes to 9 settings traits; 0x235A0203, 0x235A0207 and 0x235A0243 are unknown and
   left unanswered (empty structs are accepted with no visible effect).
-- The plugin runs the openCloseTest itself when a Detect reports 3 (at most hourly per Detect).
+- The plugin calibrates a Detect itself when it reports 3 (at most hourly): placementGuidance,
+  openCloseTest, then idle. The openCloseTest alone, straight from 3, left a factory-reset Detect
+  reading open on a closed door; the three steps by hand fixed it.
+- A Detect whose Guard was factory-reset must be factory-reset too (hold its button until the light
+  turns yellow; it reboots and pulses blue) and paired with `pair-detect`. Pairing worked from 50 ft.
 - Battery: BatteryAlgoLogTrait 0x235A0240 events, hourly: `{1: V Q14, 2: °C×100, 3: temp-compensated
   V Q14, 4: ESR Ω Q12}`; BatteryPowerSourceTrait 0x1C field 32 is the replacement indicator. HomeKit
   level maps 2.6–3.1 V to 0–100%; low below 2.8 V or when the Detect asks for a replacement.

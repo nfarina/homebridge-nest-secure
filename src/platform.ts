@@ -344,13 +344,15 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
 
   /**
    * Manual trigger: writing a test mode name (openCloseTest, pirTest, placementGuidance, idle) to
-   * <storage>/nest-secure/detect-test-mode sends it to every connected Detect.
+   * <storage>/nest-secure/detect-test-mode sends it to every connected Detect (or, with a node id
+   * after the mode, to that one).
    */
   private watchTestModeTrigger(): void {
     const file = join(this.api.user.storagePath(), 'nest-secure', 'detect-test-mode');
     watchFile(file, { interval: 2000 }, () => {
       if (!existsSync(file)) return;
-      const mode = readFileSync(file, 'utf8').trim() as keyof typeof DetectTestMode;
+      // "<mode>" for every connected Detect, or "<mode> <node id hex>" for one.
+      const [mode, only] = readFileSync(file, 'utf8').trim().split(/\s+/) as [keyof typeof DetectTestMode, string | undefined];
       try {
         unlinkSync(file);
       } catch {
@@ -358,6 +360,7 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
       }
       if (!(mode in DetectTestMode)) return this.log.warn(`unknown Detect test mode "${mode}"`);
       for (const id of this.detectHub?.detects.keys() ?? []) {
+        if (only && id !== BigInt('0x' + only)) continue;
         this.detectHub?.setTestMode(id, mode).catch((e: Error) => this.log.warn(e.message));
       }
     });
