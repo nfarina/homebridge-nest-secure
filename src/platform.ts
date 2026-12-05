@@ -13,7 +13,7 @@ import { asNumber, field } from './weave/tlv';
 import { DetectHub, DetectTestMode, type DetectState } from './detect/service';
 import type { DetectSettings, Placement } from './detect/settings';
 
-export const PLUGIN_NAME = 'homebridge-nest-secure';
+export const PLUGIN_NAME = 'homebridge-nest-secure-local';
 export const PLATFORM_NAME = 'NestSecure';
 
 /** Endpoint certificate files in the identity directory (NSR create_owner_pki_v2.py layout). */

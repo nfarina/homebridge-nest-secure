@@ -33,7 +33,7 @@ so they now send the "match any" criteria. Use the CLI. It prompts for the Entry
 terminal:
 `python3 -m venv .venv && .venv/bin/pip install bleak && .venv/bin/python ../nest-secure-resurrection/server/enrollment/guard_ble_provision.py`
 
-In Chrome's picker the Guard shows up as a 5-character code (ours: `N0BQW`). Identify it by
+In Chrome's picker the Guard shows up as a 5-character code (ours: `AB1CD`). Identify it by
 its `0xFEAF` service data: vendor `0x235A`, product `0x000C`. A connection that ends without
 PASE makes the Guard announce "there was a problem adding Nest Guard". That's harmless; it
 keeps advertising.
@@ -49,7 +49,7 @@ keeps advertising.
   forwarding comes from 192.168.64.1. The wizard's health probes go straight to container IPs
   so they don't use up the Guard's slots.
 - The wizard's scan labels any Nest Weave node a "Nest Guard". Check the node ID against the
-  Bluetooth scan or the Wi-Fi MAC (our Guard: node `18b43000003e8784`, MAC `18:b4:30:3e:87:84`).
+  Bluetooth scan or the Wi-Fi MAC (our Guard: node `18b4300000123456`, MAC `18:b4:30:12:34:56`).
 
 ## 3. Start a capture, then enroll
 

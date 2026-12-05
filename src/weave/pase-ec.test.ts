@@ -49,7 +49,7 @@ test('context data layout', () => {
 test('EC-JPAKE round trip with a responder built from the same primitives', () => {
   const { encPart, decPart, randScalar, md, SIZES, PART } = _test;
   const local = 0x0000000000000142n;
-  const peer = 0x18b4300001452c77n;
+  const peer = 0x18b43000004b1d3cn;
   const init = new PaseInitiatorEC('TESTK3', local, peer);
   const m1 = init.step1();
   assert.equal(m1.length, 12 + 2 * PART);

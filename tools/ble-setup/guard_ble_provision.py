@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Derived from nest-secure-resurrection (https://github.com/osahum/nest-secure-resurrection),
-# Apache License 2.0. Changes in homebridge-nest-secure: WoBLE handshake order (write C1 before
+# Apache License 2.0. Changes in homebridge-nest-secure-local: WoBLE handshake order (write C1 before
 # subscribing C2), BTP acks and receive windows per OpenWeave BLEEndPoint.cpp, 16-byte Identify
 # requests, Wi-Fi credentials asked before connecting (the Guard drops an idle BLE link).
 """First-time BLE (WoBLE + PASE) provisioning tool for a factory-reset Nest Guard.

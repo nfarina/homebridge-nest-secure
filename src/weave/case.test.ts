@@ -26,7 +26,7 @@ function makeCreds(nodeId: bigint, curveName = 'secp224r1', curveId: number = Cu
   return loadEndpointCredentials(encode(cert), encode(key));
 }
 
-const GUARD = 0x18b43000003e8784n;
+const GUARD = 0x18b4300000123456n;
 const DIRECTORY = 0x18b4300200000001n;
 
 for (const [name, config] of [

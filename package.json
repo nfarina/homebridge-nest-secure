@@ -1,20 +1,37 @@
 {
-  "name": "homebridge-nest-secure",
+  "name": "homebridge-nest-secure-local",
   "displayName": "Nest Secure (local)",
-  "version": "0.0.1",
-  "private": true,
-  "description": "Runs a minimal local replacement for Nest's cloud inside Homebridge so a Nest Guard and its Nest Detects work in Apple Home.",
+  "version": "0.1.0",
+  "description": "Runs a local replacement for Nest's retired cloud inside Homebridge, so a Nest Guard and its Nest Detects keep working and show up in Apple Home.",
   "license": "Apache-2.0",
+  "author": "Nick Farina",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nfarina/homebridge-nest-secure-local.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nfarina/homebridge-nest-secure-local/issues"
+  },
+  "homepage": "https://github.com/nfarina/homebridge-nest-secure-local#readme",
   "main": "dist/index.js",
   "files": [
     "dist/**/*.js",
     "!dist/**/*.test.js",
-    "config.schema.json"
+    "config.schema.json",
+    "tools/ble-setup/*.py",
+    "tools/ble-setup/README.md",
+    "LICENSE",
+    "README.md"
   ],
   "keywords": [
     "homebridge-plugin",
+    "homebridge",
     "nest",
     "nest-secure",
+    "nest-guard",
+    "nest-detect",
+    "homekit",
+    "security-system",
     "openweave"
   ],
   "engines": {
@@ -24,7 +41,8 @@
   "scripts": {
     "build": "rm -rf dist && tsc",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test \"dist/**/*.test.js\""
+    "test": "npm run build && node --test \"dist/**/*.test.js\"",
+    "prepublishOnly": "npm test"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

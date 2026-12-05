@@ -1,4 +1,4 @@
-# homebridge-nest-secure — plan
+# homebridge-nest-secure-local — development log
 
 A Homebridge plugin that **is** the Nest cloud for one Nest Guard: it speaks just enough
 OpenWeave for the Guard (and its Nest Detects) to treat it as their service, and exposes
@@ -41,7 +41,7 @@ ID, as NSR's `MultiEndpointCASEAuth` already does for the gateway endpoints.
 ## Milestones (each ends with something observable; stop at any of them)
 
 **M0 — Prove the hardware with NSR, harvest reference data. ✅ (2026-11-30, partial)**
-Spare Guard (node `18b43000003e8784`) enrolled against NSR running on the Mac in Apple `container`.
+Spare Guard (node `18b4300000123456`) enrolled against NSR running on the Mac in Apple `container`.
 Proven on stock firmware: it accepts our service config + CA, does CASE with our directory and
 gateway, opens the tunnel, subscribes to settings (non-PIN settings pushes were ACKed), sends 13
 initial trait notifications, then live deltas, and uploads logs over BDX. Not reached: PIN push,
@@ -175,9 +175,12 @@ as a peer (speaks "Back door is open", tracks it in its issue list).
   V Q14, 4: ESR Ω Q12}`; BatteryPowerSourceTrait 0x1C field 32 is the replacement indicator. HomeKit
   level maps 2.6–3.1 V to 0–100%; low below 2.8 V or when the Detect asks for a replacement.
 
-**Later / maybe:** Detect pairing to the fabric (`NSR: detect_enroll.py`); a full in-plugin
-enrollment (PASE initiator + `RegisterServicePairAccount` + `GetFabricConfig`) so NSR is no
-longer needed at all; battery ESR.
+**Since M4 (2026-12-02 to 12-05):** Detect pairing (`dist/tools/pair-detect.js`, EC-JPAKE PASE),
+HomeKit arm requests serialized (one in flight, newest wins) with the sender logged, Detect open/close
+also taken from the Guard's facts (SecurityAlarmingTrait event 3), all three of the household's
+Detects paired, published as `homebridge-nest-secure-local`.
+
+**Later / maybe:** BDX log upload, Time sync, Guard offline fault, battery ESR warnings.
 
 ## Enrollment
 
