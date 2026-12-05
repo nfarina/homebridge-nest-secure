@@ -103,6 +103,8 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
     private readonly node: WeaveNode,
     private readonly keys: () => GuardKeys | undefined,
     private readonly settingsFor: (nodeId: bigint) => DetectSettings,
+    /** True to log every raw Detect notification at info level (diagnostics). */
+    private readonly verbose: () => boolean = () => false,
   ) {
     super();
   }
@@ -292,7 +294,8 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
     }
     const s = this.stateOf(id);
     const before = this.describe(s);
-    this.log.debug(
+    (this.verbose() ? this.log.info : this.log.debug).call(
+      this.log,
       `Detect ${hex(id)} notification${initial ? ' (initial)' : ''}: ` +
         [...n.dataElements.map((el) => `0x${el.profileId.toString(16)}=${el.data ? fmtTlv(el.data) : '-'}`), ...n.events.map((ev) => `ev${fmtTlv(ev)}`)].join(' '),
     );

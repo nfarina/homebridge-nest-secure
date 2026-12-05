@@ -163,6 +163,12 @@ as a peer (speaks "Back door is open", tracks it in its issue list).
 - The plugin calibrates a Detect itself when it reports 3 (at most hourly): placementGuidance,
   openCloseTest, then idle. The openCloseTest alone, straight from 3, left a factory-reset Detect
   reading open on a closed door; the three steps by hand fixed it.
+  Seen on the basement Detect: the openCloseTest straight from 3 stays in mode 3 (0x235A0205
+  `{1: 3}`), reports open and streams 0x235A0220 samples every second; after placementGuidance the
+  test finishes at once (mode back to 1, open/close 3 → 1). The light can stay green (placement
+  guidance) until an explicit idle command, even when the Detect already reports mode 1. While the
+  door was open, the test after placementGuidance was refused with status 0x3 on profile 0x235A0205.
+- Diagnostics: while `<storage>/nest-secure/debug` exists, raw Detect notifications log at info level.
 - A Detect whose Guard was factory-reset must be factory-reset too (hold its button until the light
   turns yellow; it reboots and pulses blue) and paired with `pair-detect`. Pairing worked from 50 ft.
 - Battery: BatteryAlgoLogTrait 0x235A0240 events, hourly: `{1: V Q14, 2: °C×100, 3: temp-compensated

@@ -113,7 +113,10 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
         if (peerNodeId === guardNodeId && remoteAddress) void this.ensureFabricSecret(remoteAddress, guardNodeId, accessToken, fabricId);
       },
     });
-    this.detectHub = new DetectHub(this.server.node, () => this.keystore?.keys(), (id) => this.detectSettings(id));
+    this.detectHub = new DetectHub(this.server.node, () => this.keystore?.keys(), (id) => this.detectSettings(id), () =>
+      // Diagnostics: while <storage>/nest-secure/debug exists, raw Detect reports are logged at info level.
+      existsSync(join(this.api.user.storagePath(), 'nest-secure', 'debug')),
+    );
     this.detectHub.on('state', (s) => this.updateDetect(s));
     this.watchTestModeTrigger();
     this.guard = new GuardService(this.server.node, guardNodeId, () => this.settings(), (inb) => this.detectHub?.onUnsolicited(inb));
