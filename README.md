@@ -1,3 +1,5 @@
+<img width="400" height="400" alt="GKrKo97aoAElRXG" src="https://github.com/user-attachments/assets/46180176-099f-493d-893b-61c197f2ac18" />
+
 # homebridge-nest-secure-local
 
 Google shut down the Nest Secure service in April 2024. A Nest Guard on stock firmware still works
