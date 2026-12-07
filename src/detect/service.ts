@@ -15,6 +15,7 @@ import { decodeStatusReport } from '../weave/message';
 import type { CaseSession } from '../weave/case';
 import { hex, type Inbound, type Transport, type WeaveNode } from '../weave/node';
 import {
+  mergeTrait,
   encodeCustomCommand,
   encodeNotification,
   encodeSubscribeRequest,
@@ -301,8 +302,9 @@ export class DetectHub extends EventEmitter<DetectHubEvents> {
     );
     for (const el of n.dataElements) {
       if (!el.data || (el.resourceId !== undefined && el.resourceId !== id)) continue;
-      s.traits.set(el.profileId, el.data);
-      this.applyTrait(s, el.profileId, el.data, false);
+      const data = mergeTrait(s.traits.get(el.profileId), el.subPath, el.data);
+      s.traits.set(el.profileId, data);
+      this.applyTrait(s, el.profileId, data, false);
     }
     let lastProfile: number | undefined;
     for (const ev of n.events) {

@@ -9,7 +9,7 @@ import { LatestWins } from './guard/latest-wins';
 import { KeyStore } from './guard/keystore';
 import { fetchFabricSecret } from './guard/fabric';
 import type { GuardDetect, GuardSettings } from './guard/settings';
-import { asNumber, field } from './weave/tlv';
+import { asBigInt, asNumber, field, fmtTlv, tlv, type TlvElement } from './weave/tlv';
 import { DetectHub, DetectTestMode, type DetectState } from './detect/service';
 import type { DetectSettings, Placement } from './detect/settings';
 
@@ -41,7 +41,7 @@ interface NestSecureConfig extends PlatformConfig {
   exitAllowanceSec?: number;
   entryAllowanceSec?: number;
   /** Paired Detects (any that connect are shown; this names and places them). */
-  detects?: { nodeId: string; name?: string; placement?: Placement; room?: string; motion?: boolean; chime?: boolean; home?: boolean; away?: boolean }[];
+  detects?: { nodeId: string; name?: string; placement?: Placement; room?: string; motion?: boolean; chime?: boolean; home?: boolean; away?: boolean; armWhenOpen?: boolean }[];
 }
 
 export class NestSecurePlatform implements DynamicPlatformPlugin {
@@ -115,11 +115,18 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     });
     this.detectHub = new DetectHub(this.server.node, () => this.keystore?.keys(), (id) => this.detectSettings(id), () =>
       // Diagnostics: while <storage>/nest-secure/debug exists, raw Detect reports are logged at info level.
-      existsSync(join(this.api.user.storagePath(), 'nest-secure', 'debug')),
+      this.debugEnabled(),
     );
     this.detectHub.on('state', (s) => this.updateDetect(s));
     this.watchTestModeTrigger();
-    this.guard = new GuardService(this.server.node, guardNodeId, () => this.settings(), (inb) => this.detectHub?.onUnsolicited(inb));
+    this.watchArmTrigger();
+    this.guard = new GuardService(
+      this.server.node,
+      guardNodeId,
+      () => this.settings(),
+      (inb) => this.detectHub?.onUnsolicited(inb),
+      () => this.debugEnabled(),
+    );
     this.guard.on('state', (s) => this.updateAccessory(s));
     this.guard.on('fact', (f) => {
       if (!this.knownDetects().includes(f.nodeId)) return;
@@ -240,7 +247,25 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
     async (mode) => {
       const actor = this.config.users?.[0]?.name;
       if (!this.guard || !this.keystore || !actor) throw new Error('Guard is not ready');
-      await this.guard.setArmMode(mode, this.keystore.userId(actor));
+      // Like the Nest app's "arm anyway", for Detects configured with armWhenOpen: the Guard skips each
+      // one listed in argument 3 until it closes. Any other open sensor makes the Guard refuse.
+      const open = mode !== 'off' ? this.guard.issues(2) : [];
+      const nameOf = (e: TlvElement) => {
+        const id = asBigInt(field(e, 2));
+        return id !== undefined ? this.detectSettings(id, true).name : 'an unknown sensor';
+      };
+      const bypass = open.filter((e) => {
+        const id = asBigInt(field(e, 2));
+        return id !== undefined && !!this.config.detects?.find((d) => BigInt('0x' + d.nodeId) === id)?.armWhenOpen;
+      });
+      const blocking = open.filter((e) => !bypass.includes(e));
+      if (blocking.length) {
+        const names = blocking.map(nameOf).join(', ');
+        this.log.warn(`can't arm "${mode}": open: ${names}`);
+        throw new Error(`open: ${names}`);
+      }
+      if (bypass.length) this.log.info(`arming "${mode}" with ${bypass.map(nameOf).join(', ')} open; protected again once closed`);
+      await this.guard.setArmMode(mode, this.keystore.userId(actor), 10000, bypass.length ? [tlv.array(3, bypass)] : []);
     },
     (mode) => {
       const s = this.guard?.state;
@@ -350,6 +375,44 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
    * <storage>/nest-secure/detect-test-mode sends it to every connected Detect (or, with a node id
    * after the mode, to that one).
    */
+  /** Diagnostics: while <storage>/nest-secure/debug exists, raw Guard and Detect messages are logged at info level. */
+  private debugEnabled(): boolean {
+    return existsSync(join(this.api.user.storagePath(), 'nest-secure', 'debug'));
+  }
+
+  /**
+   * Diagnostics: "<off|home|away> [tag=value …]" in <storage>/nest-secure/guard-arm sends an arm command
+   * as the first keypad user, with extra arguments: a number, true/false, or issues1/issues2/issues3
+   * (that list of the Guard's issue trait, copied).
+   */
+  private watchArmTrigger(): void {
+    const file = join(this.api.user.storagePath(), 'nest-secure', 'guard-arm');
+    watchFile(file, { interval: 2000 }, () => {
+      if (!existsSync(file)) return;
+      const [mode, ...args] = readFileSync(file, 'utf8').trim().split(/\s+/);
+      try {
+        unlinkSync(file);
+      } catch {
+        /* already gone */
+      }
+      const actor = this.config.users?.[0]?.name;
+      if (!this.guard || !this.keystore || !actor || !['off', 'home', 'away'].includes(mode)) return this.log.warn(`guard-arm: cannot send "${mode}"`);
+      const extra: TlvElement[] = [];
+      for (const a of args) {
+        const [t, v] = a.split('=');
+        const tag = Number(t);
+        const m = /^issues([123])$/.exec(v ?? '');
+        if (m) extra.push(tlv.array(tag, this.guard.issues(Number(m[1]) as 1 | 2 | 3)));
+        else if (v === 'true' || v === 'false') extra.push(tlv.bool(tag, v === 'true'));
+        else extra.push(tlv.uint(tag, Number(v)));
+      }
+      this.log.info(`guard-arm: "${mode}" with ${extra.length ? extra.map((e) => fmtTlv(e)).join(' ') : 'no extra arguments'}`);
+      this.guard
+        .setArmMode(mode as ArmMode, this.keystore.userId(actor), 10000, extra)
+        .catch((e: Error) => this.log.warn(`guard-arm: ${e.message}`));
+    });
+  }
+
   private watchTestModeTrigger(): void {
     const file = join(this.api.user.storagePath(), 'nest-secure', 'detect-test-mode');
     watchFile(file, { interval: 2000 }, () => {

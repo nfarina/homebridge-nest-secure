@@ -160,6 +160,7 @@ name the Guard can say, and restart Homebridge:
   deck get a spoken name of their own ("Back door is open").
 - `chime: false` stops the Guard chiming when it opens. `motion: false` turns off its motion
   sensing. `home` / `away: false` keep it from setting off the alarm in that mode.
+  `armWhenOpen: true` lets the system arm while it's open (see Everyday notes).
 
 After it connects, a new Detect reports its door sensor as uncalibrated and the plugin calibrates it
 (log: `calibrating its open/close sensor`). Check: open and close the door and watch the contact
@@ -173,6 +174,10 @@ sensor in Home follow.
 - **After a Homebridge restart** the Guard and Detects reconnect on their own within a few minutes.
   `used unknown key … sending KeyError` in the log is normal then: it tells them to start a new
   session.
+- **Arming with a door open:** the Guard won't arm while a door or window is open, and Home shows
+  the arm as failed (the log names the door). For a Detect with `armWhenOpen: true`, arming goes ahead
+  anyway, like the Nest app's "arm anyway": that Detect is skipped until it closes, then protected
+  again.
 - **Back up** `$HB/nest-secure/` (the identity and the Guard's keys). Without the identity, the Guard
   has to be factory-reset and enrolled again.
 

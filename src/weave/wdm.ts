@@ -9,7 +9,7 @@
  *     data element = {1: path{1: {1: resource id, 2: profile id | [profile id, schema version]}}, 2: data version, 10: data}
  *   CustomCommand     0x2A request/response (M3)
  */
-import { asBigInt, asNumber, decode, encode, field, tlv, type TlvElement } from './tlv';
+import { asBigInt, asNumber, decode, encode, field, tlv, type Tag, type TlvElement } from './tlv';
 
 export const PROFILE_WDM = 0x0000000b;
 
@@ -31,8 +31,26 @@ export interface TraitPath {
 
 export interface DataElement extends TraitPath {
   dataVersion?: bigint;
-  /** The trait data container (or the value at the path). */
+  /** Tags below the trait root that `data` replaces; empty when it is the whole trait. */
+  subPath: Tag[];
+  /** The trait data container (or the value at `subPath`). */
   data?: TlvElement;
+}
+
+const sameTag = (a: Tag, b: Tag) =>
+  a === b || (typeof a === 'object' && typeof b === 'object' && a !== null && b !== null && a.profile === b.profile && a.tag === b.tag);
+
+/**
+ * Applies a data element to the stored trait: a whole-trait element replaces it; a partial one (the
+ * Guard sends e.g. only field 2 of its issue trait when a door opens) replaces just that field.
+ */
+export function mergeTrait(base: TlvElement | undefined, subPath: Tag[], data: TlvElement): TlvElement {
+  if (!subPath.length) return data;
+  const [head, ...rest] = subPath;
+  const children = base?.type === 'struct' ? base.value : [];
+  const old = children.find((c) => sameTag(c.tag, head));
+  const value = { ...mergeTrait(old, rest, data), tag: head } as TlvElement;
+  return tlv.struct(base?.tag ?? null, old ? children.map((c) => (c === old ? value : c)) : [...children, value]);
 }
 
 export interface SubscribeRequest {
@@ -122,9 +140,12 @@ export function parseNotification(payload: Uint8Array): Notification {
   const dataElements: DataElement[] = [];
   if (list?.type === 'array') {
     for (const el of list.value) {
-      const p = parseInstance(field(el, 1));
+      const path = field(el, 1);
+      const p = parseInstance(path);
       if (!p) continue;
-      dataElements.push({ ...p, dataVersion: asBigInt(field(el, 2)), data: field(el, 10) });
+      // The instance comes first; the elements after it name fields below the trait root (field 1 also has tag 1).
+      const subPath = path?.type === 'path' ? path.value.slice(path.value.findIndex((c) => c.tag === 1) + 1).map((c) => c.tag) : [];
+      dataElements.push({ ...p, dataVersion: asBigInt(field(el, 2)), subPath, data: field(el, 10) });
     }
   }
   return {

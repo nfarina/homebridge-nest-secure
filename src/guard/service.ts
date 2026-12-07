@@ -18,6 +18,7 @@ import { decodeStatusReport } from '../weave/message';
 import type { CaseSession } from '../weave/case';
 import { hex, type Inbound, type Transport, type WeaveNode } from '../weave/node';
 import {
+  mergeTrait,
   encodeCustomCommand,
   encodeNotification,
   encodeSubscribeRequest,
@@ -28,7 +29,7 @@ import {
   PROFILE_WDM,
   WdmMsg,
 } from '../weave/wdm';
-import { asBigInt, asNumber, field, tlv, type TlvElement, fmtTlv } from '../weave/tlv';
+import { asBigInt, asNumber, decode, field, tlv, type TlvElement, fmtTlv } from '../weave/tlv';
 import { buildSettingsElements, type GuardSettings } from './settings';
 
 /** Traits we subscribe to on the Guard (NSR kGuardLiveTraits). */
@@ -99,6 +100,8 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
     private readonly settings: () => GuardSettings | undefined,
     /** WDM from other nodes (Detects behind the Guard). */
     private readonly otherPeer?: (inb: Inbound) => void,
+    /** True to log raw Guard notifications and command replies at info level (diagnostics). */
+    private readonly verbose: () => boolean = () => false,
   ) {
     super();
     node.handle(PROFILE_WDM, (inb) => this.onUnsolicited(inb));
@@ -240,9 +243,10 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
       this.log.warn(`undecodable notification from Guard: ${(e as Error).message}`);
       return;
     }
-    this.log.debug(
+    (this.verbose() ? this.log.info : this.log.debug).call(
+      this.log,
       `Guard notification: ` +
-        [...n.dataElements.map((el) => `0x${el.profileId.toString(16)}${el.resourceId !== undefined && el.resourceId !== this.guardNodeId ? '@' + el.resourceId.toString(16) : ''}=${el.data ? fmtTlv(el.data) : '-'}`), ...n.events.map((ev) => `ev${fmtTlv(ev)}`)].join(' '),
+        [...n.dataElements.map((el) => `0x${el.profileId.toString(16)}${el.resourceId !== undefined && el.resourceId !== this.guardNodeId ? '@' + el.resourceId.toString(16) : ''}${el.subPath.length ? '/' + el.subPath.map(String).join('/') : ''}=${el.data ? fmtTlv(el.data) : '-'}`), ...n.events.map((ev) => `ev${fmtTlv(ev)}`)].join(' '),
     );
     let lastProfile: number | undefined;
     for (const ev of n.events) {
@@ -264,7 +268,7 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
     let changed = false;
     for (const el of n.dataElements) {
       if (!el.data || (el.resourceId !== undefined && el.resourceId !== this.guardNodeId)) continue;
-      this.state.traits.set(el.profileId, el.data);
+      this.state.traits.set(el.profileId, mergeTrait(this.state.traits.get(el.profileId), el.subPath, el.data));
       changed = true;
     }
     if (!changed) return;
@@ -317,7 +321,18 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
    * Arm or disarm (SecurityArmTrait 0x235a0303 schema v5, command 1), as `userId` via the "remote app"
    * method (4). Resolves when the Guard accepts; rejects on refusal or timeout.
    */
-  setArmMode(mode: ArmMode, userId: bigint, timeoutMs = 10000): Promise<void> {
+  /** Entries of one list in the Guard's issue trait (0x235a0306: 1 = blocking, 2 = open sensors, 3 = ?). */
+  issues(list: 1 | 2 | 3): TlvElement[] {
+    const t = this.state.traits.get(GuardTrait.BlockingIssues);
+    const l = t && field(t, list);
+    return l && (l.type === 'array' || l.type === 'struct') ? l.value : [];
+  }
+
+  /**
+   * `extra`: further command arguments after {1: mode, 2: actor}. Argument 3 = an array of issue entries
+   * (as in list 2 of the issue trait) arms despite those open sensors ("arm anyway").
+   */
+  setArmMode(mode: ArmMode, userId: bigint, timeoutMs = 10000, extra: TlvElement[] = []): Promise<void> {
     const link = this.link;
     if (!link) return Promise.reject(new Error('Guard is not connected'));
     const wire = { off: 1, home: 2, away: 3 }[mode];
@@ -327,6 +342,7 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
     const payload = encodeCustomCommand(this.guardNodeId, GuardTrait.SecurityArm, 5, 1, [
       tlv.uint(1, wire),
       tlv.struct(2, [tlv.uint(1, 4), tlv.bytes(2, user)]),
+      ...extra,
     ]);
     return new Promise((resolve, reject) => {
       let exchangeId = 0;
@@ -349,6 +365,21 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
           clearTimeout(timer);
           this.node.endExchange(this.guardNodeId, inb.msg.exchangeId, true);
           if (inb.msg.profileId === PROFILE_WDM && inb.msg.messageType === WdmMsg.CustomCommandResponse) {
+            // The reply carries a result {2: {1: code}}: 1 armed; 3 not armed (seen with an open door and
+            // no bypass list). The Guard answers this way even when it refuses.
+            let result: number | undefined;
+            try {
+              const reply = inb.msg.payload.length ? decode(inb.msg.payload) : undefined;
+              if (this.verbose()) this.log.info(`arm reply: ${reply ? fmtTlv(reply) : '(empty)'}`);
+              const r2 = reply && field(reply, 2);
+              result = r2 && asNumber(field(r2, 1));
+            } catch {
+              /* no readable result */
+            }
+            if (mode !== 'off' && result !== undefined && result !== 1) {
+              reject(new Error(`Guard did not arm "${mode}" (result ${result})`));
+              return;
+            }
             this.log.info(`Guard accepted arm mode "${mode}"`);
             resolve();
           } else if (inb.msg.profileId === Profile.Common && inb.msg.messageType === CommonMsg.StatusReport) {

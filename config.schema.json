@@ -144,6 +144,12 @@
               "title": "Alarm when opened in Away mode",
               "type": "boolean",
               "default": true
+            },
+            "armWhenOpen": {
+              "title": "Can be open when arming",
+              "type": "boolean",
+              "default": false,
+              "description": "Arming from Apple Home still works while this one is open; it is skipped until it closes, then protected again. Other open doors or windows stop the arm."
             }
           }
         }

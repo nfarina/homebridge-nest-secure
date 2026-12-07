@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { encodeCustomCommand, parseNotification, parseSubscribeRequest, encodeSubscribeRequest } from './wdm';
+import { encodeCustomCommand, encodeNotification, mergeTrait, parseNotification, parseSubscribeRequest, encodeSubscribeRequest } from './wdm';
 import { decode, encode, field, tlv } from './tlv';
 
 test('arm command args match the encoding the real Guard accepted (NSR _build_arm_command_args_hex)', () => {
@@ -38,4 +38,23 @@ test('Guard notification decodes path [profile, schema version] and data (real G
   assert.equal(n.dataElements[0].schemaVersion, 5);
   assert.equal(n.dataElements[0].resourceId, 0x18b4300000123456n);
   assert.equal(field(n.dataElements[0].data!, 3)!.value, 2n);
+});
+
+test('a partial notification replaces only its field of the stored trait', () => {
+  const base = tlv.struct(10, [tlv.array(1, []), tlv.array(2, []), tlv.array(3, [])]);
+  const entry = tlv.struct(null, [tlv.uint(1, 1), tlv.uint(2, 0x18b4300000123456n)]);
+  const payload = encodeNotification(1n, [
+    tlv.struct(null, [
+      tlv.path(1, [tlv.struct(1, [tlv.array(2, [tlv.uint(null, 0x235a0306), tlv.uint(null, 2)])]), tlv.null(2)]),
+      tlv.uint(2, 7),
+      tlv.array(10, [entry]),
+    ]),
+  ]);
+  const [el] = parseNotification(payload).dataElements;
+  assert.deepEqual(el.subPath, [2]);
+  const merged = mergeTrait(base, el.subPath, el.data!);
+  const list2 = field(merged, 2);
+  assert.equal(list2?.type === 'array' && list2.value.length, 1);
+  assert.equal(field(merged, 1)?.type, 'array');
+  assert.equal(mergeTrait(base, [], el.data!), el.data);
 });
