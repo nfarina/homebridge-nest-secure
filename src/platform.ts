@@ -330,7 +330,7 @@ export class NestSecurePlatform implements DynamicPlatformPlugin {
 
     svc.getCharacteristic(Target).updateValue(target);
     svc.getCharacteristic(Current).updateValue(current);
-    svc.getCharacteristic(C.StatusFault).updateValue(s.online && s.blockingIssues.length === 0 ? C.StatusFault.NO_FAULT : C.StatusFault.GENERAL_FAULT);
+    svc.getCharacteristic(C.StatusFault).updateValue(s.online && !s.unresponsive && s.blockingIssues.length === 0 ? C.StatusFault.NO_FAULT : C.StatusFault.GENERAL_FAULT);
     (svc.getCharacteristic(C.StatusTampered) as Characteristic).updateValue(C.StatusTampered.NOT_TAMPERED);
   }
 

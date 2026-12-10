@@ -214,3 +214,13 @@ event history, multiple Guards.
   (`mergeTrait`), not replace it.
 - The plugin only bypasses Detects configured with `armWhenOpen`; with any other sensor open it refuses
   before sending the command, naming the open sensors in the log.
+
+### Tunnel reconnects (verified on hardware)
+
+- The Guard sometimes reopens its tunnel on a new TCP connection (seen after ~18 h) and keeps using
+  the CASE sessions and WDM subscriptions it already has inside it: no new SubscribeRequest. Anything
+  sent on the old connection is lost while notifications keep arriving on the new one, so the link
+  looks healthy. Tunneled flows now always send through the gateway's newest tunnel connection.
+- An unanswered arm command sets `unresponsive`, which shows as a fault on the HomeKit security
+  system until the Guard answers again or resubscribes.
+

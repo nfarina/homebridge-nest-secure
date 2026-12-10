@@ -189,6 +189,7 @@ sensor in Home follow.
 | Nothing in the log after enrolling | Check that the Guard can reach `advertiseHost` on TCP and UDP 11095 (firewall), and that the address hasn't changed. |
 | The Guard won't arm (`blocking=[49]` in the log) | No keypad user is configured; add one to `users` and restart. |
 | A Detect reads open on a closed door, or never changes | Recalibrate it by hand. Write each line below to `$HB/nest-secure/detect-test-mode`, a few seconds apart: `placementGuidance <node id>` (its light turns green when the magnet is near), then `openCloseTest <node id>`, then `idle <node id>`. The door must be closed. |
+| The security system shows a fault in Home and the log says the Guard is not answering commands | Restart Homebridge, and include the log lines around it in a bug report. |
 | A Detect never appears after a battery change | It may have lost its pairing: pair it again (step 7). |
 | Need the raw messages from a Detect | Create an empty file `$HB/nest-secure/debug`; delete it to stop. |
 

@@ -52,6 +52,8 @@ export type AlarmState = 'none' | 'prealarm' | 'alarming';
 
 export interface GuardState {
   online: boolean;
+  /** The Guard's last command went unanswered (cleared by its next reply or a new subscription). */
+  unresponsive: boolean;
   armMode?: ArmMode;
   armState?: ArmState;
   alarmState?: AlarmState;
@@ -90,7 +92,7 @@ export interface GuardFact {
 }
 
 export class GuardService extends EventEmitter<GuardServiceEvents> {
-  readonly state: GuardState = { online: false, blockingIssues: [], traits: new Map() };
+  readonly state: GuardState = { online: false, unresponsive: false, blockingIssues: [], traits: new Map() };
   private link?: Link;
   private dataVersion = BigInt(Date.now());
 
@@ -149,6 +151,7 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
       version: inb.msg.version,
       subscriptionId,
     };
+    this.setUnresponsive(false);
     this.log.info(`Guard subscribed to ${req.paths.length} settings traits (sub 0x${subscriptionId.toString(16)}, timeout ${timeout}s)`);
 
     const cfg = this.settings();
@@ -348,6 +351,7 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
       let exchangeId = 0;
       const timer = setTimeout(() => {
         this.node.endExchange(this.guardNodeId, exchangeId, true);
+        this.setUnresponsive(true);
         reject(new Error('Guard did not answer the arm command'));
       }, timeoutMs);
       exchangeId = this.node.startExchange(
@@ -363,6 +367,7 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
         },
         (inb) => {
           clearTimeout(timer);
+          this.setUnresponsive(false);
           this.node.endExchange(this.guardNodeId, inb.msg.exchangeId, true);
           if (inb.msg.profileId === PROFILE_WDM && inb.msg.messageType === WdmMsg.CustomCommandResponse) {
             // The reply carries a result {2: {1: code}}: 1 armed; 3 not armed (seen with an open door and
@@ -392,6 +397,14 @@ export class GuardService extends EventEmitter<GuardServiceEvents> {
         },
       );
     });
+  }
+
+  private setUnresponsive(v: boolean): void {
+    if (this.state.unresponsive === v) return;
+    this.state.unresponsive = v;
+    if (v) this.log.warn('the Guard is not answering commands; Home shows a fault until it does');
+    else this.log.info('the Guard is answering commands again');
+    this.emit('state', this.state);
   }
 
   // -------------------------------------------------------------------------

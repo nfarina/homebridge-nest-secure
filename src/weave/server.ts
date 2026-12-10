@@ -64,6 +64,12 @@ class TcpConnection implements Transport {
 export class WeaveServer {
   readonly node: WeaveNode;
   private readonly servers: Server[] = [];
+  /**
+   * The newest tunnel connection from each border gateway (by its node id). The Guard reopens its tunnel
+   * on a new TCP connection from time to time and keeps using the sessions it already has inside it, so
+   * flows created on an older connection must send through this one.
+   */
+  private readonly tunnels = new Map<bigint, TcpConnection>();
 
   constructor(private readonly opts: WeaveServerOptions) {
     this.node = new WeaveNode({ credentialsFor: opts.credentialsFor, allowedPeers: opts.allowedPeers, acceptTunneledPeer: opts.acceptTunneledPeer, log: opts.log });
@@ -83,6 +89,7 @@ export class WeaveServer {
       socket.on('error', (e) => this.log.debug(`${conn.description}: ${e.message}`));
       socket.on('close', () => {
         this.log.debug(`${conn.description}: closed${conn.tunnel ? ' (tunnel down)' : ''}`);
+        if (conn.tunnel && this.tunnels.get(conn.tunnel.session.peerNodeId) === conn) this.tunnels.delete(conn.tunnel.session.peerNodeId);
         this.node.dropSessionsFor(conn);
       });
     });
@@ -168,6 +175,7 @@ export class WeaveServer {
           info = ` role=${roles[p[0]] ?? p[0]} type=${p[1]} srcIntf=${p[2]} liveness=${p[3]}/${p.readUInt16LE(4)}s`;
         }
         conn.tunnel = { session: inb.session, flows: new Map() };
+        this.tunnels.set(inb.session.peerNodeId, conn);
         // TunnelOpenV2: role, type, src interface, liveness strategy (1 byte each), liveness timeout LE16, fabric id LE64, routes…
         const fabricOff = inb.msg.messageType === TunnelMsg.OpenV2 ? 6 : 0;
         const fabricId = p.length >= fabricOff + 8 ? p.readBigUInt64LE(fabricOff) : undefined;
@@ -184,6 +192,7 @@ export class WeaveServer {
         break;
       case TunnelMsg.Close:
         this.log.info(`tunnel closed by ${hex(inb.peerNodeId)}`);
+        if (conn.tunnel && this.tunnels.get(conn.tunnel.session.peerNodeId) === conn) this.tunnels.delete(conn.tunnel.session.peerNodeId);
         conn.tunnel = undefined;
         inb.status(Profile.Common, CommonStatus.Success);
         break;
@@ -193,7 +202,10 @@ export class WeaveServer {
   }
 
   private onTunneledPacket(conn: TcpConnection, payload: Buffer, session: CaseSession): void {
-    if (!conn.tunnel) conn.tunnel = { session, flows: new Map() };
+    if (!conn.tunnel) {
+      conn.tunnel = { session, flows: new Map() };
+      if (!this.tunnels.has(session.peerNodeId)) this.tunnels.set(session.peerNodeId, conn);
+    }
     if (payload[0] !== TUNNEL_HEADER_V1) {
       this.log.warn(`${conn.description}: unknown tunnel header version ${payload[0]}`);
       return;
@@ -210,6 +222,7 @@ export class WeaveServer {
     const flowKey = `${pkt.src.toString('hex')}.${pkt.srcPort}>${pkt.dst.toString('hex')}`;
     let flow = conn.tunnel.flows.get(flowKey);
     if (!flow) {
+      const gateway = conn.tunnel.session.peerNodeId;
       const src = Buffer.from(pkt.dst);
       const dst = Buffer.from(pkt.src);
       const dstPort = pkt.srcPort;
@@ -219,7 +232,7 @@ export class WeaveServer {
         // Inside the tunnel the source node id is usually omitted: it is implied by the IPv6 interface id.
         peerNodeId: nodeIdFromInterfaceId(pkt.src),
         description: `tun ${formatIp6(dst)}.${dstPort}→${src.readUInt16BE(14).toString(16)}`,
-        send: (wire: Buffer) => this.sendTunneled(conn, buildUdp6(src, dst, WEAVE_PORT, dstPort, wire)),
+        send: (wire: Buffer) => this.sendTunneled(this.tunnels.get(gateway) ?? conn, buildUdp6(src, dst, WEAVE_PORT, dstPort, wire)),
       };
       conn.tunnel.flows.set(flowKey, flow);
     }
